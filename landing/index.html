@@ -2,572 +2,660 @@
 <html lang="ru" data-theme="light">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>DNA-DB Enterprise v4.0.0-GA — СУБД на Rust по принципу ДНК</title>
-<meta name="description" content="DNA-DB Enterprise v4.0.0-GA — СУБД на Rust по принципу ДНК: хранение обычных цифровых данных с самовосстановлением (2-битная упаковка, двойная нить, RS(4+2)). LSM-движок: DnaQL, SQL 32/32 (JOIN/UNION/CTE/оконные/UPSERT/транзакции), pgwire (PostgreSQL protocol), Raft-кластер, S3-тиринг, PITR, TLS 1.3/Argon2id, RS(4+2) самовосстановление, Prometheus, Kubernetes. Бенчмарки против MySQL 8.4 и PostgreSQL 17.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DNA-DB Enterprise v4.3.0 — ДНК-СУБД с MySQL/PostgreSQL-совместимостью</title>
+<meta name="description" content="DNA-DB Enterprise v4.3.0 — СУБД на Rust с хранением в двойной спирали ДНК: MySQL-wire и PostgreSQL-wire нативно, online ALTER TABLE, оконные функции, веб-панель, Prometheus/Grafana, Docker. Пошаговый запуск и миграция WordPress за 3 шага.">
 <style>
 :root{
-  /* light theme (default) */
   color-scheme:light;
-  --bg:#f4f8fb; --bg2:#eaf1f7; --panel:#ffffff; --panel2:#edf3f9;
-  --line:#d3dfe9; --text:#223742; --muted:#51677a; --dim:#7d94a6;
-  --accent:#1f6c92; --accent2:#188a52; --gold:#b45309; --red:#b42323;
-  --code:#eef4f9; --code-text:#163a4f; --code-inline:#155e83; --code-key:#0e6b93;
-  --nav-bg:rgba(244,248,251,.9);
-  --hero-g1:rgba(31,108,146,.10); --hero-g2:rgba(24,138,82,.07);
-  --ok-bg:rgba(24,138,82,.10); --ok-border:rgba(24,138,82,.42); --ok-text:#15803d;
-  --img-bg:#ffffff; --lb-bg:rgba(15,23,32,.93);
+  --bg:#f4f8fb; --bg2:#eaf1f7; --panel:#ffffff; --line:#d3dfe9;
+  --text:#223742; --muted:#51677a; --dim:#7d94a6;
+  --accent:#1f6c92; --accent2:#188a52; --gold:#b45309;
+  --code-bg:#0d1424; --code-text:#dbe6f5;
+  --tag-bg:rgba(24,138,82,.12); --tag-text:#15803d;
+  --nav:rgba(244,248,251,.92);
+  --shadow:0 8px 28px rgba(23,52,72,.10);
 }
 html[data-theme="dark"]{
-  /* dark theme */
   color-scheme:dark;
-  --bg:#070b16; --bg2:#0a1020; --panel:#0d1428; --panel2:#111a33;
-  --line:#1c2a4a; --text:#dbe4ff; --muted:#8fa0c9; --dim:#5f6f99;
-  --accent:#39d0ff; --accent2:#22c55e; --gold:#f59e0b; --red:#f87171;
-  --code:#0a0f1e; --code-text:#c9e4ff; --code-inline:#9fd8ff; --code-key:#7dd3fc;
-  --nav-bg:rgba(7,11,22,.86);
-  --hero-g1:rgba(57,208,255,.14); --hero-g2:rgba(34,197,94,.10);
-  --ok-bg:rgba(34,197,94,.12); --ok-border:rgba(34,197,94,.4); --ok-text:#4ade80;
-  --img-bg:#ffffff; --lb-bg:rgba(4,7,14,.92);
+  --bg:#070b16; --bg2:#0a1020; --panel:#0d1428; --line:#1c2a4a;
+  --text:#dbe4ff; --muted:#8fa0c9; --dim:#5f6f99;
+  --accent:#39d0ff; --accent2:#22c55e; --gold:#f59e0b;
+  --code-bg:#0a0f1e; --code-text:#c9e4ff;
+  --tag-bg:rgba(34,197,94,.14); --tag-text:#4ade80;
+  --nav:rgba(7,11,22,.9);
+  --shadow:0 8px 28px rgba(0,0,0,.45);
 }
-*{margin:0;padding:0;box-sizing:border-box}
+*{box-sizing:border-box}
 html{scroll-behavior:smooth}
-body{background:var(--bg);color:var(--text);font-family:"Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;line-height:1.6;overflow-x:hidden}
-a{color:var(--accent);text-decoration:none}
+body{
+  margin:0; background:var(--bg); color:var(--text);
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  line-height:1.6; font-size:clamp(15px,1.05vw + 8px,17px);
+}
+.wrap{max-width:1080px; margin:0 auto; padding:0 clamp(14px,4vw,28px)}
+h1,h2,h3{line-height:1.25; margin:0 0 .5em}
+h1{font-size:clamp(1.9rem,5.2vw,3.1rem); letter-spacing:-.02em}
+h2{font-size:clamp(1.4rem,3.2vw,2rem); letter-spacing:-.01em; margin-top:2.2em}
+h3{font-size:clamp(1.1rem,2vw,1.3rem)}
+p{margin:.4em 0 .9em}
+a{color:var(--accent); text-decoration:none}
 a:hover{text-decoration:underline}
-.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
-h2{font-size:30px;letter-spacing:-.4px;margin:6px 0 18px}
-h3{font-size:19px;margin:22px 0 10px;color:var(--text)}
-.kicker{color:var(--accent);font-size:12.5px;font-weight:700;letter-spacing:2.4px;text-transform:uppercase;margin-top:14px}
-.lead{color:var(--muted);font-size:16.5px;max-width:820px;margin-bottom:14px}
-.note{color:var(--dim);font-size:13.5px;margin:10px 0 4px}
-section{padding:64px 0 30px}
-code{background:var(--code);border:1px solid var(--line);border-radius:5px;padding:1px 6px;font-size:.92em;color:var(--code-inline)}
-pre{background:var(--code);border:1px solid var(--line);border-radius:12px;padding:16px 18px;overflow-x:auto;font-size:13.5px;line-height:1.55;margin:12px 0 8px;color:var(--code-text)}
-pre .c{color:var(--dim)}
-pre .k{color:var(--code-key)}
-
-/* language visibility */
-html[lang="ru"] .en{display:none}
-html[lang="en"] .ru{display:none}
-
+.muted{color:var(--muted)}
+.small{font-size:.86em}
 /* nav */
-nav{position:sticky;top:0;z-index:50;background:var(--nav-bg);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
-.nav-in{display:flex;align-items:center;gap:12px;height:58px}
-.logo{display:flex;align-items:center;gap:9px;font-weight:700;font-size:16px;white-space:nowrap;color:var(--text)}
-.logo .dna{font-size:20px}
-.logo b{color:var(--accent)}
-nav .links{display:flex;gap:11px;margin-left:auto;flex-wrap:wrap}
-nav .links a{color:var(--muted);font-size:13px;white-space:nowrap}
-nav .links a:hover{color:var(--accent);text-decoration:none}
-.lang-btn{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:4px 12px;font-size:13px;cursor:pointer;margin-left:6px}
-.lang-btn:hover{border-color:var(--accent)}
-
+nav{
+  position:sticky; top:0; z-index:50; backdrop-filter:blur(8px);
+  background:var(--nav); border-bottom:1px solid var(--line);
+}
+nav .wrap{display:flex; align-items:center; gap:14px; height:56px; flex-wrap:nowrap}
+.brand{font-weight:800; letter-spacing:-.02em; white-space:nowrap; font-size:1.05rem}
+.brand span{color:var(--accent2)}
+.nav-links{display:flex; gap:14px; margin-left:auto}
+.nav-links a{color:var(--muted); font-size:.92rem; white-space:nowrap}
+.nav-links a:hover{color:var(--accent); text-decoration:none}
+.lang-sw{display:flex; gap:4px; margin-left:10px}
+.lang-sw button{
+  border:1px solid var(--line); background:var(--panel); color:var(--muted);
+  border-radius:7px; padding:3px 9px; font-size:.82rem; cursor:pointer;
+}
+.lang-sw button.on{background:var(--accent); border-color:var(--accent); color:#fff}
+#themeBtn{
+  border:1px solid var(--line); background:var(--panel); color:var(--text);
+  border-radius:7px; padding:3px 9px; cursor:pointer; font-size:.9rem;
+}
+@media (max-width:900px){ .nav-links a:not(.keep){display:none} }
 /* hero */
-header{padding:80px 0 60px;background:
-  radial-gradient(800px 380px at 15% -10%, var(--hero-g1), transparent 60%),
-  radial-gradient(700px 340px at 90% 0%, var(--hero-g2), transparent 60%),
-  var(--bg)}
-h1{font-size:42px;line-height:1.15;letter-spacing:-.5px}
-h1 .accent{color:var(--accent)}
-.ver{display:inline-block;background:var(--ok-bg);border:1px solid var(--ok-border);color:var(--ok-text);font-size:13px;border-radius:999px;padding:3px 12px;margin-bottom:18px;letter-spacing:.4px}
-.sub{color:var(--muted);font-size:17.5px;max-width:800px;margin:18px 0 22px}
-.badges{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:28px}
-.badge{font-size:12.5px;color:var(--muted);border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:4px 10px}
-.badge b{color:var(--text)}
-.cta{display:flex;gap:12px;flex-wrap:wrap}
-.btn{display:inline-block;padding:11px 22px;border-radius:10px;font-weight:600;font-size:15px;border:1px solid var(--line)}
-.btn.primary{background:linear-gradient(135deg,#0ea5e9,#22c55e);color:#04121c;border:none}
-.btn.primary:hover{filter:brightness(1.1);text-decoration:none}
-.btn.ghost{color:var(--text);background:var(--panel)}
-.btn.ghost:hover{border-color:var(--accent);text-decoration:none}
-
-/* stats */
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin:-30px auto 0;position:relative;z-index:2;padding-bottom:10px}
-.stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px}
-.stat .n{font-size:25px;font-weight:700;color:var(--accent)}
-.stat .n.g{color:var(--accent2)} .stat .n.o{color:var(--gold)}
-.stat .t{color:var(--muted);font-size:12.5px;margin-top:2px}
-
-/* features */
-.feat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
-.feat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px}
-.feat .ico{font-size:22px}
-.feat h3{margin:8px 0 6px;font-size:16.5px}
-.feat p{color:var(--muted);font-size:14px}
-.feat code{font-size:.88em}
-.feat .new{display:inline-block;background:var(--ok-bg);border:1px solid var(--ok-border);color:var(--ok-text);border-radius:6px;font-size:10.5px;padding:1px 7px;letter-spacing:.5px;vertical-align:2px;margin-left:6px}
-
-/* data table */
-table.data{width:100%;border-collapse:collapse;font-size:14px;margin:16px 0 8px}
-table.data th{color:var(--dim);font-weight:600;text-align:left;border-bottom:1px solid var(--line);padding:8px 10px}
-table.data td{border-bottom:1px solid var(--line);padding:8px 10px;color:var(--muted)}
-table.data td.best{color:var(--accent2);font-weight:700}
-table.data td b{color:var(--text)}
-
-/* v400 strip */
-.v400{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:16px 0 6px}
-.v400 .cell{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
-.v400 .n{font-size:21px;font-weight:700;color:var(--gold)}
-.v400 .n small{font-size:12px;color:var(--muted);font-weight:400}
-.v400 .t{font-size:12.5px;color:var(--muted);margin-top:2px}
-
-/* charts / screenshots */
-.shots,.chart-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-top:10px}
-.shot,.chart-grid figure{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px;cursor:zoom-in}
-.shot img,.chart-grid img{width:100%;display:block;border-radius:8px;background:var(--img-bg)}
-figcaption{color:var(--muted);font-size:13px;padding:8px 4px 2px;text-align:center}
-
-/* tests */
-.test-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
-.test{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px}
-.test .ok{font-size:21px;font-weight:700;color:var(--accent2)}
-.test .ok.g{color:var(--gold)}
-.test h4{font-size:14.5px;margin:4px 0 4px}
-.test p{color:var(--muted);font-size:13px;margin-bottom:6px}
-.test a{font-size:12.5px}
-
-/* docs */
-.docs-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}
-.doc{display:block;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:13px 16px;color:var(--text)}
-.doc:hover{border-color:var(--accent);text-decoration:none}
-.doc b{display:block;font-size:14px;color:var(--accent)}
-.doc span{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
-
-/* guide */
-.guide h3{margin-top:30px;padding-top:2px}
-.guide h3 .num{color:var(--accent);margin-right:8px}
-
-/* footer */
-footer{border-top:1px solid var(--line);margin-top:50px;padding:30px 0 40px;color:var(--dim);font-size:13.5px;text-align:center}
-footer .f1{margin-bottom:6px}
-
-/* lightbox */
-#lb{position:fixed;inset:0;background:var(--lb-bg);display:none;align-items:center;justify-content:center;z-index:100;cursor:zoom-out;padding:24px}
-#lb.open{display:flex}
-#lb img{max-width:96vw;max-height:92vh;border-radius:10px;box-shadow:0 10px 60px rgba(0,0,0,.7)}
-
-@media(max-width:760px){
-  h1{font-size:31px} h2{font-size:24px}
-  nav .links{display:none}
-  header{padding:56px 0 46px}
+header.hero{
+  padding:clamp(40px,7vw,84px) 0 clamp(30px,5vw,54px);
+  background:
+    radial-gradient(60% 90% at 20% 0%, rgba(31,108,146,.12), transparent 60%),
+    radial-gradient(50% 80% at 85% 10%, rgba(24,138,82,.10), transparent 60%);
+}
+.badge{
+  display:inline-block; background:var(--tag-bg); color:var(--tag-text);
+  border-radius:999px; padding:3px 13px; font-size:.85rem; font-weight:600;
+}
+.hero p.lead{
+  font-size:clamp(1.02rem,1.6vw + 8px,1.25rem); color:var(--muted);
+  max-width:46em; margin-top:.8em;
+}
+.cta{display:flex; gap:12px; flex-wrap:wrap; margin-top:1.4em}
+.btn{
+  display:inline-block; border-radius:10px; padding:10px 20px; font-weight:600;
+  border:1px solid var(--accent); text-decoration:none; font-size:.95rem;
+}
+.btn.primary{background:var(--accent); color:#fff}
+.btn.primary:hover{filter:brightness(1.08); text-decoration:none}
+.btn.ghost{color:var(--accent); background:transparent}
+.btn.ghost:hover{background:rgba(31,108,146,.08); text-decoration:none}
+.stats{
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+  gap:12px; margin-top:2.2em;
+}
+.stat{
+  background:var(--panel); border:1px solid var(--line); border-radius:12px;
+  padding:14px 16px; box-shadow:var(--shadow);
+}
+.stat b{display:block; font-size:clamp(1.15rem,2.4vw,1.5rem)}
+.stat span{color:var(--muted); font-size:.85rem}
+/* sections & cards */
+section{scroll-margin-top:70px}
+.grid{
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr));
+  gap:16px; margin-top:1.2em;
+}
+.card{
+  background:var(--panel); border:1px solid var(--line); border-radius:14px;
+  padding:18px 20px; box-shadow:var(--shadow);
+}
+.card h3{margin-top:0}
+.card .ico{font-size:1.5rem}
+.shots{
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr));
+  gap:14px; margin-top:1.2em;
+}
+.shots figure{margin:0; background:var(--panel); border:1px solid var(--line); border-radius:14px; overflow:hidden}
+.shots img{display:block; width:100%; height:auto; background:var(--bg2)}
+.shots figcaption{padding:9px 14px; font-size:.86rem; color:var(--muted)}
+/* steps */
+.step{
+  background:var(--panel); border:1px solid var(--line); border-radius:14px;
+  padding:18px 20px; margin-top:16px; box-shadow:var(--shadow);
+}
+.step h3{display:flex; align-items:center; gap:10px}
+.step h3 .num{
+  flex:none; width:1.7em; height:1.7em; border-radius:50%;
+  background:var(--accent2); color:#fff; font-size:.8em;
+  display:inline-flex; align-items:center; justify-content:center; font-weight:700;
+}
+pre{
+  background:var(--code-bg); color:var(--code-text); border-radius:11px;
+  padding:14px 16px; overflow-x:auto; font-size:.86rem; line-height:1.5;
+  margin:.7em 0 .3em; position:relative;
+}
+pre code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; white-space:pre}
+code.inline{
+  background:rgba(125,140,160,.14); border-radius:5px; padding:1px 6px;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.9em;
+}
+.copybtn{
+  position:absolute; top:8px; right:8px; border:1px solid rgba(255,255,255,.25);
+  background:rgba(255,255,255,.08); color:#cfe3f5; border-radius:7px;
+  padding:2px 9px; font-size:.75rem; cursor:pointer;
+}
+.copybtn:hover{background:rgba(255,255,255,.16)}
+.tabs{display:flex; gap:8px; flex-wrap:wrap; margin-top:.6em}
+.tabbtn{
+  border:1px solid var(--line); background:var(--bg2); color:var(--muted);
+  border-radius:8px; padding:5px 13px; cursor:pointer; font-size:.88rem;
+}
+.tabbtn.on{background:var(--accent); border-color:var(--accent); color:#fff}
+.tabpane{display:none}
+.tabpane.on{display:block}
+.note{
+  border-left:3px solid var(--accent2); background:var(--tag-bg);
+  border-radius:0 10px 10px 0; padding:10px 14px; margin:.8em 0; font-size:.92rem;
+}
+.note.warn{border-left-color:var(--gold); background:rgba(180,83,9,.10)}
+.tbl-wrap{overflow-x:auto; -webkit-overflow-scrolling:touch}
+table.tbl{width:100%; border-collapse:collapse; font-size:.9rem; margin:.8em 0}
+table.tbl th,table.tbl td{border:1px solid var(--line); padding:7px 11px; text-align:left; vertical-align:top}
+table.tbl th{background:var(--bg2)}
+.mcard{
+  background:var(--panel); border:1px solid var(--line); border-radius:14px;
+  padding:18px 20px; margin-top:16px; box-shadow:var(--shadow);
+}
+.mcard h3{display:flex; align-items:center}
+.mcard h3 .num{
+  flex:none; width:1.7em; height:1.7em; border-radius:50%;
+  background:var(--gold); color:#fff; font-size:.8em; margin-right:10px;
+  display:inline-flex; align-items:center; justify-content:center; font-weight:700;
+}
+.charts{display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin-top:1.2em}
+.charts figure{margin:0; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:12px}
+.charts img{display:block; width:100%; height:auto}
+.charts figcaption{font-size:.84rem; color:var(--muted); padding-top:8px}
+footer{margin-top:4em; border-top:1px solid var(--line); padding:26px 0 40px; color:var(--muted); font-size:.9rem}
+footer .cols{display:flex; gap:28px; flex-wrap:wrap}
+footer a{color:var(--accent)}
+.lang{display:none}
+.lang.on{display:block}
+@media (max-width:640px){
+  .cta .btn{flex:1 1 auto; text-align:center}
+  nav .wrap{height:auto; padding-top:8px; padding-bottom:8px; flex-wrap:wrap}
+  .nav-links{margin-left:0}
 }
 </style>
 </head>
 <body>
-
 <nav>
-  <div class="wrap nav-in">
-    <div class="logo"><span class="dna">🧬</span> DNA<b>-DB</b> <span style="color:var(--dim);font-weight:400;font-size:13px">Enterprise</span></div>
-    <div class="links">
-      <a href="#features"><span class="ru">Возможности</span><span class="en">Features</span></a>
-      <a href="#bench"><span class="ru">Бенчмарки</span><span class="en">Benchmarks</span></a>
-      <a href="#mysql"><span class="ru">MySQL-режим</span><span class="en">MySQL mode</span></a>
-      <a href="#resources"><span class="ru">Ресурсы</span><span class="en">Resources</span></a>
-      <a href="#charts"><span class="ru">Графики</span><span class="en">Charts</span></a>
-      <a href="#tests"><span class="ru">Тесты</span><span class="en">Testing</span></a>
-      <a href="#shots"><span class="ru">Скриншоты</span><span class="en">Screenshots</span></a>
-      <a href="#guide"><span class="ru">Руководство</span><span class="en">Guide</span></a>
-      <a href="#docs"><span class="ru">Документация</span><span class="en">Docs</span></a>
-      <a href="https://github.com/nsmykh70-creator/dna-db-core">GitHub ↗</a>
+  <div class="wrap">
+    <div class="brand">DNA-DB <span>Enterprise</span></div>
+    <div class="nav-links">
+      <a href="#features" data-i18n="nav_features">Возможности</a>
+      <a href="#start" data-i18n="nav_start">Запуск</a>
+      <a href="#migration" data-i18n="nav_migration">Миграция</a>
+      <a href="#dnaql" class="keep">DnaQL</a>
+      <a href="#bench" data-i18n="nav_bench">Бенчмарки</a>
+      <a href="https://github.com/nsmykh70-creator/dna-db-core" class="keep">GitHub</a>
     </div>
-    <button class="lang-btn" id="lang">EN</button>
-    <button class="lang-btn" id="theme" title="Тема / Theme" aria-label="Toggle theme">🌙</button>
+    <div class="lang-sw" role="group" aria-label="Language">
+      <button data-lang="ru" class="on">RU</button>
+      <button data-lang="en">EN</button>
+      <button data-lang="uk">UA</button>
+    </div>
+    <button id="themeBtn" aria-label="Theme">◐</button>
   </div>
 </nav>
 
-<header>
+<header class="hero">
   <div class="wrap">
-    <div class="ver">v4.0.0-GA · Enterprise Production Release · 2026-10-31</div>
-    <h1><span class="ru">СУБД на Rust по принципу ДНК —<br>хранение данных с <span class="accent">самовосстановлением</span></span>
-        <span class="en">A Rust database built on the DNA principle —<br>data storage with <span class="accent">self-healing</span></span></h1>
-    <p class="sub"><span class="ru">СУБД общего назначения: хранит обычные цифровые данные — таблицы, строки, ключи. Принцип хранения подсмотрен у ДНК: четвертичный алфавит и 2-битная упаковка (4 основания в байте), комплементарная двойная нить, избыточность и самовосстановление. Один бинарник: DnaQL и SQL 32/32, совместимость по проводному протоколу PostgreSQL (pgwire), кворумный Raft, S3-тиринг и PITR, TLS 1.3 / Argon2id / XChaCha20, самовосстановление RS(4+2), Prometheus-метрики и Kubernetes-манифесты. Всё подтверждено 215 тестами, kill&#8209;9-прогоном и сравнением с MySQL 8.4.6 и PostgreSQL 17.11.</span>
-    <span class="en">A general-purpose DBMS for ordinary digital data — tables, rows, keys. The storage principle is borrowed from DNA: a quaternary alphabet with 2-bit packing (4 bases per byte), a complementary dual strand, redundancy and self-repair. One binary: DnaQL plus a 32/32 SQL engine, PostgreSQL wire-protocol compatibility (pgwire), quorum Raft, S3 tiering and PITR, TLS 1.3 / Argon2id / XChaCha20, RS(4+2) self-healing, Prometheus metrics and Kubernetes manifests. Proven by 215 tests, a kill&#8209;9 durability run and a comparison against MySQL 8.4.6 and PostgreSQL 17.11.</span></p>
-    <div class="badges">
-      <span class="badge">🦀 Rust · <b><span class="ru">без unsafe в ядре</span><span class="en">no unsafe in the core</span></b></span>
-      <span class="badge">✅ <b>215/215</b> tests</span>
-      <span class="badge">🧪 SQL <b>32/32</b> conformance</span>
-      <span class="badge">🔌 <b>MySQL wire :3306</b> — <span class="ru">WordPress без плагинов</span><span class="en">WordPress with zero plugins</span></span>
-      <span class="badge">🔐 TLS 1.3 · Argon2id · XChaCha20</span>
-      <span class="badge">⚖️ AGPL-3.0 / Apache-2.0</span>
-      <span class="badge">🐧 Linux · macOS</span>
+    <span class="badge">v4.3.0 · production · 2026-12</span>
+    <div class="lang on" data-lang="ru">
+      <h1>СУБД на принципе ДНК:<br>двойная спираль, MySQL и PostgreSQL — из коробки</h1>
+      <p class="lead">DNA-DB Enterprise — движок на Rust: данные в двухнитевых спиралях с самовосстановлением, нативные протоколы MySQL 4.1 (mysqli, PDO, wp-cli, mysqldump) и PostgreSQL wire v3 (psql, DBeaver, psycopg2), online-ALTER, оконные функции, веб-панель и мониторинг. WordPress переезжает за 3 шага — без единой строки кода.</p>
+      <div class="cta">
+        <a class="btn primary" href="#start">Запуск за 5 шагов</a>
+        <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/releases/tag/v4.3.0">Release v4.3.0</a>
+      </div>
     </div>
-    <div class="cta">
-      <a class="btn primary" href="#guide"><span class="ru">Руководство: запуск за 2 минуты</span><span class="en">Guide: up in 2 minutes</span></a>
-      <a class="btn ghost" href="#bench"><span class="ru">Сравнение с MySQL и PostgreSQL</span><span class="en">MySQL &amp; PostgreSQL comparison</span></a>
-      <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/releases">Releases ↗</a>
+    <div class="lang" data-lang="en">
+      <h1>A DNA-principle database:<br>double helix, MySQL and PostgreSQL out of the box</h1>
+      <p class="lead">DNA-DB Enterprise is a Rust engine: data lives in self-healing double-strand spirals, and the server natively speaks MySQL 4.1 (mysqli, PDO, wp-cli, mysqldump) and PostgreSQL wire v3 (psql, DBeaver, psycopg2). Online ALTER, window functions, a web panel and monitoring are included. WordPress migrates in 3 steps — zero code changes.</p>
+      <div class="cta">
+        <a class="btn primary" href="#start">Up and running in 5 steps</a>
+        <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/releases/tag/v4.3.0">Release v4.3.0</a>
+      </div>
     </div>
+    <div class="lang" data-lang="uk">
+      <h1>СУБД за принципом ДНК:<br>подвійна спіраль, MySQL і PostgreSQL — з коробки</h1>
+      <p class="lead">DNA-DB Enterprise — рушій на Rust: дані у двониткових спіралях із самовідновленням, нативні протоколи MySQL 4.1 (mysqli, PDO, wp-cli, mysqldump) і PostgreSQL wire v3 (psql, DBeaver, psycopg2), online-ALTER, віконні функції, веб-панель і моніторинг. WordPress переїжджає за 3 кроки — без жодного рядка коду.</p>
+      <div class="cta">
+        <a class="btn primary" href="#start">Запуск за 5 кроків</a>
+        <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/releases/tag/v4.3.0">Release v4.3.0</a>
+      </div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>34 261 ops/s</b><span>point reads (avg 0.029 ms) · быстрее MySQL 8.4 и PostgreSQL 17*</span></div>
+      <div class="stat"><b>2 протокола</b><span>MySQL-wire :3306 · PostgreSQL-wire :5432</span></div>
+      <div class="stat"><b>339 тестов</b><span>cargo test --features cms · CI зелёный</span></div>
+      <div class="stat"><b>6 CMS E2E</b><span>WordPress · WooCommerce · Drupal · Joomla · MediaWiki · OpenCart</span></div>
+    </div>
+    <p class="small muted" style="margin-top:.6em">* docs/bench_compare_results_linux.json, benchmark-раннер проекта, --sync strict</p>
   </div>
 </header>
 
-<div class="wrap stats">
-  <div class="stat"><div class="n o">308 423 <small>rows/s</small></div><div class="t ru">пакетная запись v4.0.0-GA (строгий fsync WAL)</div><div class="t en">batched write on v4.0.0-GA (strict WAL fsync)</div></div>
-  <div class="stat"><div class="n g">32 / 32</div><div class="t ru">SQL-соответствие: 0 unsupported, 0 mismatch</div><div class="t en">SQL conformance: 0 unsupported, 0 mismatch</div></div>
-  <div class="stat"><div class="n">215 / 215</div><div class="t ru">cargo test --release: unit + SQL + recovery + Raft + pgwire</div><div class="t en">cargo test --release: unit + SQL + recovery + Raft + pgwire</div></div>
-  <div class="stat"><div class="n g">0 / 123 408</div><div class="t ru">потерь после kill -9 (fsync на каждый ack)</div><div class="t en">losses after kill -9 (fsync per ack)</div></div>
-  <div class="stat"><div class="n"><span class="ru">1,05 <small>с</small></span><span class="en">1.05 <small>s</small></span></div><div class="t ru">Raft failover (SLA &lt; 2 c), 0 потерь закоммиченного</div><div class="t en">Raft failover (SLA &lt; 2 s), zero committed loss</div></div>
-</div>
-
+<main class="wrap">
 <section id="features">
-  <div class="wrap">
-    <div class="kicker">Features</div>
-    <h2><span class="ru">Что внутри</span><span class="en">What's inside</span></h2>
-    <div class="feat-grid">
-      <div class="feat"><span class="ico">🌳</span><h3>LSM-движок + WAL</h3><p class="ru">Три режима fsync (strict/relaxed/off), атомарные сегменты, bloom-фильтры, checkpoint и компакция.</p><p class="en">Three fsync modes (strict/relaxed/off), atomic segment writes, bloom filters, checkpoint and compaction.</p></div>
-      <div class="feat"><span class="ico">🧬</span><h3><span class="ru">DnaQL</span><span class="en">DnaQL</span></h3><p class="ru">Пайплайны <code>|&gt;</code>: ANALYZE SEQUENCE/LOCUS, GC_CONTENT, MELTING_TEMP, реверс-комплемент, транскрипция, перевод, нечёткий bitap-поиск.</p><p class="en">Pipelines <code>|&gt;</code>: ANALYZE SEQUENCE/LOCUS, GC_CONTENT, MELTING_TEMP, reverse-complement, transcription, translation, fuzzy bitap search.</p></div>
-      <div class="feat"><span class="ico">🗺️</span><h3><span class="ru">Прозрачное хранение: SHOW STORAGE</span><span class="en">Transparent storage: SHOW STORAGE</span><span class="new">v4.1</span></h3><p class="ru">Оператор пишет обычный SQL — <code>SHOW STORAGE FOR users WHERE id = 5;</code> показывает хромосому, локус, точный ключ и физическое представление каждого значения; <code>sql2dnaql</code> транслирует SQL в DnaQL с картой хранения; DnaQL-эквивалент — <code>ANALYZE LOCUS users:5 |&gt; STORAGE_MAP();</code>. В панели — кнопка 🔬 у каждой строки и передача STORAGE_MAP в DnaQL-консоль одним кликом. Цепочки A/C/G/T читает машина, человеку — привычные значения.</p><p class="en">The operator writes plain SQL — <code>SHOW STORAGE FOR users WHERE id = 5;</code> shows the chromosome, locus, exact key and physical representation of every value; <code>sql2dnaql</code> transpiles SQL into DnaQL with a storage map; the DnaQL equivalent is <code>ANALYZE LOCUS users:5 |&gt; STORAGE_MAP();</code>. The panel adds a 🔬 button on every row and a one-click STORAGE_MAP hand-off to the DnaQL console. Machines read the A/C/G/T chains, humans get familiar values.</p></div>
-      <div class="feat"><span class="ico">🛢️</span><h3><span class="ru">SQL-движок 32/32</span><span class="en">SQL engine 32/32</span><span class="new">v3.6</span></h3><p class="ru">INNER/LEFT/RIGHT/FULL JOIN, UNION [ALL], CTE (WITH), скалярные и коррелированные подзапросы, EXISTS, оконные функции, UPSERT (ON CONFLICT), BEGIN/COMMIT/ROLLBACK, EXPLAIN.</p><p class="en">INNER/LEFT/RIGHT/FULL JOIN, UNION [ALL], CTEs, scalar &amp; correlated subqueries, EXISTS, window functions, UPSERT (ON CONFLICT), BEGIN/COMMIT/ROLLBACK, EXPLAIN.</p></div>
-      <div class="feat"><span class="ico">🐘</span><h3><span class="ru">pgwire — протокол PostgreSQL</span><span class="en">pgwire — PostgreSQL protocol</span><span class="new">v3.7</span></h3><p class="ru"><code>psql</code>, DBeaver, Grafana и любой PG-драйвер подключаются к порту 5432. Тот же движок и ACL, что и у нативного протокола.</p><p class="en"><code>psql</code>, DBeaver, Grafana and any PG driver connect on port 5432. Same engine and ACL as the native protocol.</p></div>
-      <div class="feat"><span class="ico">⚖️</span><h3><span class="ru">Raft-консенсус</span><span class="en">Raft consensus</span><span class="new">v3.8</span></h3><p class="ru">Кворумный кластер (3+ ноды): выборы, персистентный лог, репликация с откатом по conflict_index, редирект NOT_LEADER, failover &lt; 2 c.</p><p class="en">Quorum cluster (3+ nodes): elections, persistent log, replication with conflict-index rollback, NOT_LEADER redirects, failover &lt; 2 s.</p></div>
-      <div class="feat"><span class="ico">☁️</span><h3><span class="ru">S3-тиринг и PITR</span><span class="en">S3 tiering &amp; PITR</span><span class="new">v3.9</span></h3><p class="ru">Демоушн сегментов в S3/MinIO/GCS (AWS SigV4, rustls) с Bloom-сайдкаром; консистентные снапшоты <code>pitr --target</code> и восстановление <code>pitr --restore</code>.</p><p class="en">Segment demotion to S3/MinIO/GCS (AWS SigV4, rustls) with a Bloom sidecar; consistent snapshots via <code>pitr --target</code> and restore via <code>pitr --restore</code>.</p></div>
-      <div class="feat"><span class="ico">⚡</span><h3><span class="ru">Online DDL</span><span class="en">Online DDL</span><span class="new">v3.9</span></h3><p class="ru"><code>ALTER TABLE ... ADD COLUMN</code> — мгновенно, только метаданные, без блокировок и перезаписи строк.</p><p class="en"><code>ALTER TABLE ... ADD COLUMN</code> is instant: metadata-only, no locks, no row rewrites.</p></div>
-      <div class="feat"><span class="ico">🔐</span><h3><span class="ru">Безопасность</span><span class="en">Security</span></h3><p class="ru">TLS 1.2/1.3 и mTLS на всех слушателях, Argon2id, per-table ACL, lockout по IP/логину, XChaCha20-Poly1305 при хранении, trusted-proxy SSO.</p><p class="en">TLS 1.2/1.3 and mTLS on every listener, Argon2id, per-table ACL, IP/username lockout, XChaCha20-Poly1305 at rest, trusted-proxy SSO.</p></div>
-      <div class="feat"><span class="ico">🪞</span><h3><span class="ru">Самовосстановление RS(4+2)</span><span class="en">RS(4+2) self-healing</span></h3><p class="ru">Зеркало Strand B на внешнем диске, коды Рида–Соломона с CRC на блоки, scrubber, doctor, ремонт на чтении, откат WAL.</p><p class="en">Strand B mirror on an external disk, Reed–Solomon with per-block CRC, scrubber, doctor, repair-on-read, WAL rollback.</p></div>
-      <div class="feat"><span class="ico">🖥️</span><h3><span class="ru">Веб-панель</span><span class="en">Web panel</span><span class="new">v4.1</span></h3><p class="ru">phpMyAdmin-подобная: KPI-дашборд с «Данными на диске», браузер строк с 🔬-картой хранения, SQL- и DnaQL-консоли с планом и блоком SQL → DnaQL, онлайн-компакция с размером до/после и историей запусков, пользователи и ACL, CSP-hardening.</p><p class="en">phpMyAdmin-style: KPI dashboard with a "data on disk" card, row browser with a 🔬 storage map, SQL &amp; DnaQL consoles with plans and an SQL → DnaQL block, online compaction with before/after sizes and a run history, users &amp; ACL, CSP-hardened.</p></div>
-      <div class="feat"><span class="ico">📈</span><h3><span class="ru">Prometheus и Kubernetes</span><span class="en">Prometheus &amp; Kubernetes</span><span class="new">v4.0</span></h3><p class="ru"><code>GET /metrics</code> в формате Prometheus 0.0.4: health, lesion found/repaired/unrecoverable, memtable, сегменты, плюс метрики компакции (v4.1) — <code>dnadb_compactions_total</code>, байты до/после/сэкономлено, длительность и метка времени последнего запуска, <code>dnadb_data_dir_bytes</code>. CRD <code>DnaDbCluster</code>, StatefulSet, ServiceMonitor.</p><p class="en"><code>GET /metrics</code> in Prometheus 0.0.4 format: health, lesion found/repaired/unrecoverable, memtable, segments, plus compaction metrics (v4.1) — <code>dnadb_compactions_total</code>, bytes before/after/saved, last-run duration and timestamp, <code>dnadb_data_dir_bytes</code>. CRD <code>DnaDbCluster</code>, StatefulSet, ServiceMonitor.</p></div>
-      <div class="feat"><span class="ico">🧰</span><h3><span class="ru">Инструменты</span><span class="en">Tooling</span></h3><p class="ru">CLI shell (TLS/mTLS), rotate-key без простоя, 16 python-скриптов: smoke, security, kill&#8209;9, chaos, трёхсторонний бенчмарк против MySQL/PostgreSQL.</p><p class="en">CLI shell (TLS/mTLS aware), zero-downtime rotate-key, 16 python scripts: smoke, security, kill&#8209;9, chaos, three-way MySQL/PostgreSQL benchmark.</p></div>
+  <div class="lang on" data-lang="ru"><h2>Возможности</h2></div>
+  <div class="lang" data-lang="en"><h2>Features</h2></div>
+  <div class="lang" data-lang="uk"><h2>Можливості</h2></div>
+  <div class="grid">
+    <div class="card"><div class="ico">🔌</div>
+      <div class="lang on" data-lang="ru"><h3>Два протокола нативно</h3><p>MySQL-wire 4.1 и PostgreSQL wire v3 в одном процессе: mysqli/PDO/wp-cli/mysqldump и psql/psycopg2/JDBC подключаются напрямую, без прокси и шлюзов.</p></div>
+      <div class="lang" data-lang="en"><h3>Two native protocols</h3><p>MySQL-wire 4.1 and PostgreSQL wire v3 in one process: mysqli/PDO/wp-cli/mysqldump and psql/psycopg2/JDBC connect directly — no proxies, no gateways.</p></div>
+      <div class="lang" data-lang="uk"><h3>Два протоколи нативно</h3><p>MySQL-wire 4.1 і PostgreSQL wire v3 в одному процесі: mysqli/PDO/wp-cli/mysqldump і psql/psycopg2/JDBC підключаються напряму, без проксі та шлюзів.</p></div>
+    </div>
+    <div class="card"><div class="ico">🧬</div>
+      <div class="lang on" data-lang="ru"><h3>Двойная спираль</h3><p>Каждая база — пара спиралей Strand A/B, которые можно разнести по разным носителям (локальный диск + NFS). RS(4+2), scrubber и <code class="inline">doctor</code> переживают <code class="inline">kill -9</code> и отказ диска.</p></div>
+      <div class="lang" data-lang="en"><h3>Double helix storage</h3><p>Every database is a Strand A/B pair that can live on different media (local disk + NFS). RS(4+2), a background scrubber and <code class="inline">doctor</code> survive <code class="inline">kill -9</code> and disk loss.</p></div>
+      <div class="lang" data-lang="uk"><h3>Подвійна спіраль</h3><p>Кожна база — пара спіралей Strand A/B, які можна рознести по різних носіях (локальний диск + NFS). RS(4+2), scrubber і <code class="inline">doctor</code> переживають <code class="inline">kill -9</code> і відмову диска.</p></div>
+    </div>
+    <div class="card"><div class="ico">⚡</div>
+      <div class="lang on" data-lang="ru"><h3>Online ALTER TABLE</h3><p>Мгновенный ADD COLUMN, DROP/RENAME/MODIFY/CHANGE COLUMN и RENAME TO — один атомарный WAL-батч: схема, ключи строк и индексы переписываются вместе.</p></div>
+      <div class="lang" data-lang="en"><h3>Online ALTER TABLE</h3><p>Instant ADD COLUMN plus DROP/RENAME/MODIFY/CHANGE COLUMN and RENAME TO — one atomic WAL batch rewrites schema, row keys and indexes together.</p></div>
+      <div class="lang" data-lang="uk"><h3>Online ALTER TABLE</h3><p>Миттєвий ADD COLUMN, DROP/RENAME/MODIFY/CHANGE COLUMN і RENAME TO — один атомарний WAL-батч: схема, ключі рядків та індекси переписуються разом.</p></div>
+    </div>
+    <div class="card"><div class="ico">📊</div>
+      <div class="lang on" data-lang="ru"><h3>SQL-паритет v4.3</h3><p>Prepared statements в pgwire, оконные функции, ROLLUP/CUBE/WITH ROLLUP, WITH RECURSIVE, UNION, CTE, UPSERT, транзакции, честный <code class="inline">INSERT 0 N</code>.</p></div>
+      <div class="lang" data-lang="en"><h3>SQL parity v4.3</h3><p>Prepared statements in pgwire, window functions, ROLLUP/CUBE/WITH ROLLUP, WITH RECURSIVE, UNION, CTE, UPSERT, transactions, honest <code class="inline">INSERT 0 N</code> tags.</p></div>
+      <div class="lang" data-lang="uk"><h3>SQL-паритет v4.3</h3><p>Prepared statements у pgwire, віконні функції, ROLLUP/CUBE/WITH ROLLUP, WITH RECURSIVE, UNION, CTE, UPSERT, транзакції, чесний <code class="inline">INSERT 0 N</code>.</p></div>
+    </div>
+    <div class="card"><div class="ico">🖥️</div>
+      <div class="lang on" data-lang="ru"><h3>Панель и мониторинг</h3><p>Веб-панель на :9310 (базы, таблицы, SQL/DnaQL-консоли, хранилища спиралей), <code class="inline">/metrics</code> для Prometheus и готовый дашборд Grafana.</p></div>
+      <div class="lang" data-lang="en"><h3>Panel &amp; monitoring</h3><p>Web panel on :9310 (databases, tables, SQL/DnaQL consoles, spiral storage roots), <code class="inline">/metrics</code> for Prometheus and a ready Grafana dashboard.</p></div>
+      <div class="lang" data-lang="uk"><h3>Панель і моніторинг</h3><p>Веб-панель на :9310 (бази, таблиці, SQL/DnaQL-консолі, сховища спіралей), <code class="inline">/metrics</code> для Prometheus і готовий дашборд Grafana.</p></div>
+    </div>
+    <div class="card"><div class="ico">📦</div>
+      <div class="lang on" data-lang="ru"><h3>CMS-совместимость</h3><p>E2E-прогоны WordPress, WooCommerce, Drupal, Joomla, MediaWiki и OpenCart; полный цикл wp-cli воспроизводит артефакты MariaDB 21/21; Docker-образ и docker-compose с Prometheus/Grafana.</p></div>
+      <div class="lang" data-lang="en"><h3>CMS compatibility</h3><p>E2E runs for WordPress, WooCommerce, Drupal, Joomla, MediaWiki and OpenCart; the full wp-cli cycle reproduces MariaDB artifacts 21/21; Docker image and docker-compose with Prometheus/Grafana.</p></div>
+      <div class="lang" data-lang="uk"><h3>CMS-сумісність</h3><p>E2E-прогони WordPress, WooCommerce, Drupal, Joomla, MediaWiki та OpenCart; повний цикл wp-cli відтворює артефакти MariaDB 21/21; Docker-образ і docker-compose з Prometheus/Grafana.</p></div>
     </div>
   </div>
+</section>
+
+<section id="panel">
+  <div class="lang on" data-lang="ru"><h2>Веб-панель</h2></div>
+  <div class="lang" data-lang="en"><h2>Web panel</h2></div>
+  <div class="lang" data-lang="uk"><h2>Веб-панель</h2></div>
+  <div class="shots">
+    <figure><img src="assets/screenshots/panel-01-login.png" alt="panel login" loading="lazy"><figcaption>1 · Вход / Login / Вхід</figcaption></figure>
+    <figure><img src="assets/screenshots/panel-02-dashboard.png" alt="panel dashboard" loading="lazy"><figcaption>2 · Обзор баз и спиралей / Overview / Огляд</figcaption></figure>
+    <figure><img src="assets/screenshots/panel-04-sql-console.png" alt="panel sql console" loading="lazy"><figcaption>3 · SQL-консоль / SQL console / SQL-консоль</figcaption></figure>
+  </div>
+</section>
+
+<section id="start">
+  <div class="lang on" data-lang="ru"><h2>Запуск и работа — пошагово</h2></div>
+  <div class="lang" data-lang="en"><h2>Up and running — step by step</h2></div>
+  <div class="lang" data-lang="uk"><h2>Запуск і робота — покроково</h2></div>
+
+  <div class="step">
+    <div class="lang on" data-lang="ru"><h3><span class="num">1</span>Установка — три пути</h3>
+      <p>Прод-сервер Ubuntu/Debian — одна команда; для пробы и мониторинга — Docker; для разработки — сборка из исходников.</p>
+      <div class="tabs">
+        <button class="tabbtn on" data-tab="inst-a">Одна команда (systemd)</button>
+        <button class="tabbtn" data-tab="inst-b">Docker + мониторинг</button>
+        <button class="tabbtn" data-tab="inst-c">Из исходников</button>
+      </div>
+      <div class="note">Пребилд x86_64 скачивается с проверкой sha256 — Rust-тулчейн не нужен. Создаётся systemd-юнит <code class="inline">dna-db-mysqld.service</code>: порт 3306, данные <code class="inline">/var/lib/dna-db</code>. Флаги: <code class="inline">--wordpress</code> (12 таблиц WP на старте), <code class="inline">--user user:pass</code>, <code class="inline">--port</code>, <code class="inline">--data-dir</code>, <code class="inline">--uninstall</code>.</div>
+    </div>
+    <div class="lang" data-lang="en"><h3><span class="num">1</span>Install — three paths</h3>
+      <p>Production Ubuntu/Debian — one command; for a quick trial with monitoring — Docker; for development — build from source.</p>
+      <div class="tabs">
+        <button class="tabbtn on" data-tab="inst-a">One command (systemd)</button>
+        <button class="tabbtn" data-tab="inst-b">Docker + monitoring</button>
+        <button class="tabbtn" data-tab="inst-c">From source</button>
+      </div>
+      <div class="note">The x86_64 prebuilt is downloaded with a sha256 check — no Rust toolchain needed. A systemd unit <code class="inline">dna-db-mysqld.service</code> is created: port 3306, data in <code class="inline">/var/lib/dna-db</code>. Flags: <code class="inline">--wordpress</code> (12 WP core tables at start), <code class="inline">--user user:pass</code>, <code class="inline">--port</code>, <code class="inline">--data-dir</code>, <code class="inline">--uninstall</code>.</div>
+    </div>
+    <div class="lang" data-lang="uk"><h3><span class="num">1</span>Встановлення — три шляхи</h3>
+      <p>Прод-сервер Ubuntu/Debian — одна команда; для проби й моніторингу — Docker; для розробки — збірка з вихідників.</p>
+      <div class="tabs">
+        <button class="tabbtn on" data-tab="inst-a">Одна команда (systemd)</button>
+        <button class="tabbtn" data-tab="inst-b">Docker + моніторинг</button>
+        <button class="tabbtn" data-tab="inst-c">З вихідників</button>
+      </div>
+      <div class="note">Пребілд x86_64 завантажується з перевіркою sha256 — Rust-тулчейн не потрібен. Створюється systemd-юніт <code class="inline">dna-db-mysqld.service</code>: порт 3306, дані <code class="inline">/var/lib/dna-db</code>. Прапорці: <code class="inline">--wordpress</code> (12 таблиць WP на старті), <code class="inline">--user user:pass</code>, <code class="inline">--port</code>, <code class="inline">--data-dir</code>, <code class="inline">--uninstall</code>.</div>
+    </div>
+    <div class="tabpane on" id="inst-a"><pre><code>curl -fsSL https://raw.githubusercontent.com/nsmykh70-creator/dna-db-core/cms-edition/scripts/install.sh \
+  | sudo bash -s -- --user wp:CHANGE_ME_STRONG_PASSWORD</code></pre></div>
+    <div class="tabpane" id="inst-b"><pre><code>git clone https://github.com/nsmykh70-creator/dna-db-core.git
+cd dna-db-core
+docker compose up -d --build
+#  MySQL-wire  :3306  (root / dna-db)
+#  Web panel   :9310  (root / dna-db)
+#  Prometheus  :9090
+#  Grafana     :3000  (admin / admin, dashboard "DNA-DB CMS Edition")</code></pre></div>
+    <div class="tabpane" id="inst-c"><pre><code>cargo build --release --features cms
+./target/release/dna-db-core mysqld \
+  --data-dir /var/lib/dna-db --port 3306 --user root:CHANGE_ME \
+  --admin-port 9310 --sync strict</code></pre></div>
+  </div>
+
+  <div class="step">
+    <div class="lang on" data-lang="ru"><h3><span class="num">2</span>Первая база и таблица</h3>
+      <p>Подключитесь любым mysql-клиентом (подойдёт даже клиент из комплекта MariaDB). Каждая <code class="inline">CREATE DATABASE</code> сразу создаёт пару спиралей A/B.</p>
+    </div>
+    <div class="lang" data-lang="en"><h3><span class="num">2</span>First database and table</h3>
+      <p>Connect with any mysql client (the MariaDB-bundled one works too). Every <code class="inline">CREATE DATABASE</code> immediately creates a Strand A/B pair.</p>
+    </div>
+    <div class="lang" data-lang="uk"><h3><span class="num">2</span>Перша база і таблиця</h3>
+      <p>Під'єднайтеся будь-яким mysql-клієнтом (підійде навіть клієнт із комплекту MariaDB). Кожна <code class="inline">CREATE DATABASE</code> одразу створює пару спіралей A/B.</p>
+    </div>
+    <pre><code>mysql --no-defaults -h 127.0.0.1 -P 3306 -u root -pdna-db \
+      -e "CREATE DATABASE shop"
+
+mysql --no-defaults -h 127.0.0.1 -P 3306 -u root -pdna-db -D shop
+
+CREATE TABLE customers (
+  id      INT PRIMARY KEY,
+  name    VARCHAR(100),
+  balance FLOAT
+);
+INSERT INTO customers VALUES (1,'Alice',100.0),(2,'Bob',250.5),(3,'Carol',90.0);
+SELECT id, name, balance FROM customers ORDER BY balance DESC;
+SHOW TABLES;</code></pre>
+  </div>
+
+  <div class="step">
+    <div class="lang on" data-lang="ru"><h3><span class="num">3</span>SQL-поверхность v4.3: online DDL и окна</h3>
+      <p>ALTER выполняется на живой базе одним атомарным батчем; оконные функции, ROLLUP/CUBE, WITH RECURSIVE и prepared statements — на месте. Для psql и DBeaver слушает PostgreSQL-wire на :5432.</p>
+    </div>
+    <div class="lang" data-lang="en"><h3><span class="num">3</span>SQL surface v4.3: online DDL and windows</h3>
+      <p>ALTER runs on a live database as one atomic batch; window functions, ROLLUP/CUBE, WITH RECURSIVE and prepared statements are built in. For psql and DBeaver the PostgreSQL-wire listener is on :5432.</p>
+    </div>
+    <div class="lang" data-lang="uk"><h3><span class="num">3</span>SQL-поверхня v4.3: online DDL і вікна</h3>
+      <p>ALTER виконується на живій базі одним атомарним батчем; віконні функції, ROLLUP/CUBE, WITH RECURSIVE і prepared statements — на місці. Для psql і DBeaver слухає PostgreSQL-wire на :5432.</p>
+    </div>
+    <pre><code>-- мгновенный ALTER: метаданные, без перезаписи строк
+ALTER TABLE customers ADD COLUMN email VARCHAR(200);
+
+-- оконные функции
+SELECT name, balance, RANK() OVER (ORDER BY balance DESC) AS rnk
+FROM customers;
+
+-- psql / DBeaver / psycopg2 (PostgreSQL wire, :5432)
+psql "host=127.0.0.1 port=5432 dbname=shop user=root"</code></pre>
+  </div>
+
+  <div class="step">
+    <div class="lang on" data-lang="ru"><h3><span class="num">4</span>Веб-панель: <code class="inline">http://СЕРВЕР:9310</code></h3>
+      <p>Логин — тот же, что в <code class="inline">--user</code> (для Docker: root / dna-db). Кнопка «Создать базу (2 спирали)»: имя базы, корень для Strand A (локальный диск) и для Strand B — выберите сетевое хранилище (NFS/SMB), чтобы переживать отказ любого носителя. Вкладки: базы и спирали, таблицы, SQL- и DnaQL-консоли, редактор строк, хранилища, обслуживание и компакция.</p>
+    </div>
+    <div class="lang" data-lang="en"><h3><span class="num">4</span>Web panel: <code class="inline">http://SERVER:9310</code></h3>
+      <p>Log in with the credentials from <code class="inline">--user</code> (Docker: root / dna-db). The “Create database (2 spirals)” button takes a database name, a root for Strand A (local disk) and one for Strand B — pick a network share (NFS/SMB) so any single medium can fail safely. Tabs: databases &amp; spirals, tables, SQL and DnaQL consoles, row editor, storage roots, maintenance and compaction.</p>
+    </div>
+    <div class="lang" data-lang="uk"><h3><span class="num">4</span>Веб-панель: <code class="inline">http://СЕРВЕР:9310</code></h3>
+      <p>Логін — той самий, що у <code class="inline">--user</code> (для Docker: root / dna-db). Кнопка «Створити базу (2 спіралі)»: ім'я бази, корінь для Strand A (локальний диск) і для Strand B — оберіть мережеве сховище (NFS/SMB), щоб переживати відмову будь-якого носія. Вкладки: бази і спіралі, таблиці, SQL- та DnaQL-консолі, редактор рядків, сховища, обслуговування і компакція.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="lang on" data-lang="ru"><h3><span class="num">5</span>Мониторинг: Prometheus и Grafana</h3>
+      <p><code class="inline">/metrics</code> на :9310 отдаёт текстовый формат Prometheus 0.0.4 (счётчики сессий/запросов/ошибок, uptime, базы/спирали/корни хранения) и открыт для скрейпа без авторизации — как все scrape-цели; <code class="inline">/api/*</code> остаётся под bearer-токеном. Дашборд Grafana «DNA-DB CMS Edition» (11 панелей) идёт в комплекте с docker-compose.</p>
+    </div>
+    <div class="lang" data-lang="en"><h3><span class="num">5</span>Monitoring: Prometheus and Grafana</h3>
+      <p><code class="inline">/metrics</code> on :9310 serves Prometheus text format 0.0.4 (session/query/error counters, uptime, databases/spirals/storage roots) and is open for scraping like every scrape target; <code class="inline">/api/*</code> stays bearer-protected. The Grafana dashboard “DNA-DB CMS Edition” (11 panels) ships with docker-compose.</p>
+    </div>
+    <div class="lang" data-lang="uk"><h3><span class="num">5</span>Моніторинг: Prometheus і Grafana</h3>
+      <p><code class="inline">/metrics</code> на :9310 віддає текстовий формат Prometheus 0.0.4 (лічильники сесій/запитів/помилок, uptime, бази/спіралі/корні зберігання) і відкритий для скрейпу без авторизації — як усі scrape-цілі; <code class="inline">/api/*</code> залишається під bearer-токеном. Дашборд Grafana «DNA-DB CMS Edition» (11 панелей) іде в комплекті з docker-compose.</p>
+    </div>
+    <pre><code>curl -s http://127.0.0.1:9310/metrics | head
+
+# monitoring/prometheus.yml
+scrape_configs:
+  - job_name: dna-db-cms
+    static_configs:
+      - targets: ['dna-db:9310']
+        labels: { service: dna-db, edition: cms }</code></pre>
+  </div>
+
+  <div class="step">
+    <div class="lang on" data-lang="ru"><h3><span class="num">6</span>Подключение приложения или CMS</h3>
+      <p>Приложение видит обычную MySQL — достаточно строки подключения. Для WordPress см. раздел «Миграция» ниже: там те же переменные и путь за 3 шага.</p>
+    </div>
+    <div class="lang" data-lang="en"><h3><span class="num">6</span>Point your app or CMS at it</h3>
+      <p>The application sees plain MySQL — one connection string is enough. For WordPress see the “Migration” section below: the same variables, a 3-step path.</p>
+    </div>
+    <div class="lang" data-lang="uk"><h3><span class="num">6</span>Підключення застосунку або CMS</h3>
+      <p>Застосунок бачить звичайну MySQL — достатньо рядка підключення. Для WordPress дивіться розділ «Міграція» нижче: ті самі змінні й шлях за 3 кроки.</p>
+    </div>
+    <pre><code>// wp-config.php (WordPress) — или DB_HOST/DB_USER/DB_PASSWORD в вашем стеке
+define( 'DB_NAME',     'shop' );
+define( 'DB_USER',     'root' );
+define( 'DB_PASSWORD', 'dna-db' );
+define( 'DB_HOST',     '127.0.0.1:3306' );
+define( 'DB_CHARSET',  'utf8mb4' );</code></pre>
+  </div>
+</section>
+
+<section id="migration">
+  <div class="lang on" data-lang="ru">
+    <h2>Миграция WordPress с MySQL — за 3 шага</h2>
+    <p>Без изменения кода WordPress, плагинов или темы. Данные едут штатным <code class="inline">mysqldump</code>, переключение — одна строка в <code class="inline">wp-config.php</code> (гайд целиком: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/WP_MIGRATION_3STEPS_RU.md">docs/WP_MIGRATION_3STEPS_RU.md</a>).</p>
+  </div>
+  <div class="lang" data-lang="en">
+    <h2>WordPress off MySQL — in 3 steps</h2>
+    <p>No WordPress, plugin or theme code changes. Data travels via plain <code class="inline">mysqldump</code>; the cutover is one line in <code class="inline">wp-config.php</code> (full guide: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/WP_MIGRATION_3STEPS_RU.md">docs/WP_MIGRATION_3STEPS_RU.md</a>).</p>
+  </div>
+  <div class="lang" data-lang="uk">
+    <h2>Міграція WordPress з MySQL — за 3 кроки</h2>
+    <p>Без зміни коду WordPress, плагінів чи теми. Дані їдуть штатним <code class="inline">mysqldump</code>, перемикання — один рядок у <code class="inline">wp-config.php</code> (повний гайд: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/WP_MIGRATION_3STEPS_RU.md">docs/WP_MIGRATION_3STEPS_RU.md</a>).</p>
+  </div>
+
+  <div class="mcard">
+    <div class="lang on" data-lang="ru"><h3><span class="num"></span>Установить DNA-DB и создать базу с двумя спиралями</h3>
+      <p>Шаг 0 — пауза писателей: <code class="inline">define('DISABLE_WP_CRON', true);</code> в wp-config.php и резервный дамп. Затем установите DNA-DB (шаг 1 выше) и нажмите в панели «Создать базу (2 спирали)»: имя <code class="inline">wordpress</code>, Strand A — локальный диск, Strand B — сетевое хранилище. Из клиента: <code class="inline">CREATE DATABASE wordpress</code>.</p>
+    </div>
+    <div class="lang" data-lang="en"><h3><span class="num"></span>Install DNA-DB and create a two-spiral database</h3>
+      <p>Step 0 — pause writers: <code class="inline">define('DISABLE_WP_CRON', true);</code> in wp-config.php plus a backup dump. Then install DNA-DB (step 1 above) and hit “Create database (2 spirals)” in the panel: name <code class="inline">wordpress</code>, Strand A on local disk, Strand B on network storage. From a client: <code class="inline">CREATE DATABASE wordpress</code>.</p>
+    </div>
+    <div class="lang" data-lang="uk"><h3><span class="num"></span>Встановити DNA-DB і створити базу з двома спіралями</h3>
+      <p>Крок 0 — пауза для писців: <code class="inline">define('DISABLE_WP_CRON', true);</code> у wp-config.php і резервний дамп. Потім встановіть DNA-DB (крок 1 вище) і натисніть у панелі «Створити базу (2 спіралі)»: ім'я <code class="inline">wordpress</code>, Strand A — локальний диск, Strand B — мережеве сховище. З клієнта: <code class="inline">CREATE DATABASE wordpress</code>.</p>
+    </div>
+    <pre><code>mysqldump --no-defaults -h OLD_HOST -P 3306 -u OLD_USER -pOLD_PASS \
+  --single-transaction wordpress &gt; wordpress_pre_migration.sql</code></pre>
+  </div>
+
+  <div class="mcard">
+    <div class="lang on" data-lang="ru"><h3><span class="num"></span>Перенести данные штатным mysqldump</h3>
+      <p>DNA-DB отвечает на <code class="inline">SHOW CREATE TABLE</code> и <code class="inline">SELECT</code> как MySQL, поэтому обычный дампер работает без доработок. Гейт сам разворачивает условные комментарии <code class="inline">/*!NNNNN … */</code> и MariaDB-форму <code class="inline">/*M!NNNNN … */</code>, <code class="inline">LOCK TABLES</code>, <code class="inline">AUTO_INCREMENT</code> и <code class="inline">ON UPDATE CURRENT_TIMESTAMP</code>. Альтернатива для чистой установки — <code class="inline">wp core install</code> прямо против DNA-DB.</p>
+    </div>
+    <div class="lang" data-lang="en"><h3><span class="num"></span>Move the data with plain mysqldump</h3>
+      <p>DNA-DB answers <code class="inline">SHOW CREATE TABLE</code> and <code class="inline">SELECT</code> like MySQL, so an off-the-shelf dumper works unchanged. The gate expands conditional comments <code class="inline">/*!NNNNN … */</code> and the MariaDB form <code class="inline">/*M!NNNNN … */</code>, plus <code class="inline">LOCK TABLES</code>, <code class="inline">AUTO_INCREMENT</code> and <code class="inline">ON UPDATE CURRENT_TIMESTAMP</code>. For a clean install, run <code class="inline">wp core install</code> straight against DNA-DB.</p>
+    </div>
+    <div class="lang" data-lang="uk"><h3><span class="num"></span>Перенести дані штатним mysqldump</h3>
+      <p>DNA-DB відповідає на <code class="inline">SHOW CREATE TABLE</code> і <code class="inline">SELECT</code> як MySQL, тож звичайний дампер працює без доробок. Гейт сам розгортає умовні коментарі <code class="inline">/*!NNNNN … */</code> і MariaDB-форму <code class="inline">/*M!NNNNN … */</code>, <code class="inline">LOCK TABLES</code>, <code class="inline">AUTO_INCREMENT</code> і <code class="inline">ON UPDATE CURRENT_TIMESTAMP</code>. Альтернатива для чистого встановлення — <code class="inline">wp core install</code> прямо проти DNA-DB.</p>
+    </div>
+    <pre><code># dump from the old MySQL / выгрузка со старого MySQL
+mysqldump --no-defaults -h OLD_HOST -P 3306 -u OLD_USER -pOLD_PASS \
+  wordpress &gt; wordpress.sql
+
+# import into DNA-DB / импорт в DNA-DB
+mysql --no-defaults -h DNA_DB_HOST -P 3306 -u root -pdna-db wordpress \
+  &lt; wordpress.sql</code></pre>
+  </div>
+
+  <div class="mcard">
+    <div class="lang on" data-lang="ru"><h3><span class="num"></span>Переключить WordPress и проверить</h3>
+      <p>Правка <code class="inline">wp-config.php</code> — единственная строка кода, которая меняется. Затем проверки wp-cli, панель и Grafana — и вернуть крон, убрав <code class="inline">DISABLE_WP_CRON</code>.</p>
+    </div>
+    <div class="lang" data-lang="en"><h3><span class="num"></span>Cutover and verification</h3>
+      <p>Editing <code class="inline">wp-config.php</code> is the only code change. Then wp-cli checks, the panel and Grafana — and re-enable cron by removing <code class="inline">DISABLE_WP_CRON</code>.</p>
+    </div>
+    <div class="lang" data-lang="uk"><h3><span class="num"></span>Перемкнути WordPress і перевірити</h3>
+      <p>Правка <code class="inline">wp-config.php</code> — єдиний рядок коду, що змінюється. Потім перевірки wp-cli, панель і Grafana — і повернути крон, прибравши <code class="inline">DISABLE_WP_CRON</code>.</p>
+    </div>
+    <pre><code>wp db check --dbhost=DNA_DB_HOST:3306 --dbuser=root --dbpass=dna-db
+wp core verify-checksums
+wp plugin list</code></pre>
+  </div>
+
+  <div class="lang on" data-lang="ru"><div class="note warn"><b>Откат.</b> Верните <code class="inline">DB_HOST</code> на старый MySQL — сайт продолжит работать; данные в DNA-DB остаются копией, ничего удалять не нужно.</div></div>
+  <div class="lang" data-lang="en"><div class="note warn"><b>Rollback.</b> Point <code class="inline">DB_HOST</code> back at the old MySQL and the site keeps running; the DNA-DB copy stays untouched, nothing to delete.</div></div>
+  <div class="lang" data-lang="uk"><div class="note warn"><b>Відкат.</b> Поверніть <code class="inline">DB_HOST</code> на старий MySQL — сайт продовжить працювати; дані в DNA-DB залишаться копією, нічого видаляти не треба.</div></div>
+</section>
+
+<section id="dnaql">
+  <div class="lang on" data-lang="ru">
+    <h2>DnaQL — предметный язык поверх спиралей</h2>
+    <p>Родной язык DNA-DB: поиск паттернов ДНК с настоящими дистанциями Хэмминга и Левенштейна, связи через комплементарные последовательности, пайплайны. Транслятор <code class="inline">sql2dnaql</code> переводит SQL-запросы в DnaQL автоматически (<code class="inline">dna-db-core sql2dnaql --sql "SELECT …"</code>).</p>
+  </div>
+  <div class="lang" data-lang="en">
+    <h2>DnaQL — a domain language over the helices</h2>
+    <p>DNA-DB's native language: DNA pattern search with true Hamming and Levenshtein distances, links via complementary sequences, pipelines. The <code class="inline">sql2dnaql</code> translator converts SQL queries automatically (<code class="inline">dna-db-core sql2dnaql --sql "SELECT …"</code>).</p>
+  </div>
+  <div class="lang" data-lang="uk">
+    <h2>DnaQL — предметна мова поверх спіралей</h2>
+    <p>Рідна мова DNA-DB: пошук патернів ДНК зі справжніми дистанціями Гемінга й Левенштейна, зв'язки через комплементарні послідовності, пайплайни. Транслятор <code class="inline">sql2dnaql</code> переводить SQL-запити автоматично (<code class="inline">dna-db-core sql2dnaql --sql "SELECT …"</code>).</p>
+  </div>
+  <pre><code>// Quick DnaQL
+chr_variants ? 'ATGCGATCGATC' ~1 -&gt; chr_patients(patient_id) =&gt; emit locus, mismatches, name;
+
+// Standard DnaQL — same query, formal form
+FIND PATTERN 'ATGCGATCGATC'
+IN CHROMOSOME chr_variants
+WHERE HAMMING_DISTANCE &lt;= 1
+LINK chr_patients VIA COMPLEMENT(patient_id)
+EMIT locus, mismatches, name;</code></pre>
 </section>
 
 <section id="bench">
-  <div class="wrap">
-    <div class="kicker">Benchmarks</div>
-    <h2><span class="ru">DNA-DB против MySQL 8.4.6 и PostgreSQL 17.11</span><span class="en">DNA-DB vs MySQL 8.4.6 &amp; PostgreSQL 17.11</span></h2>
-    <p class="lead"><span class="ru">Одинаковая нагрузка, ключи и последовательность RNG на всех трёх системах, у каждой — durability по умолчанию. Одна машина (Debian 13, 2 vCPU), один клиент. Прогон v3.5.0 от 2026-10-31, методика <code>scripts/bench_compare.py</code>.</span>
-    <span class="en">Identical workload, keys and RNG sequence on all three systems, each at its default durability. Same machine (Debian 13, 2 vCPU), one client. v3.5.0 run dated 2026-10-31, methodology <code>scripts/bench_compare.py</code>.</span></p>
-
-    <table class="data">
-      <tr><th><span class="ru">Фаза</span><span class="en">Phase</span></th><th>DNA-DB v3.5.0</th><th>MySQL 8.4.6</th><th>PostgreSQL 17.11</th></tr>
-      <tr><td><span class="ru">Запись по одной строке (ack на каждую)</span><span class="en">Single-row insert (ack per row)</span></td><td class="best">36 260</td><td>4 353</td><td>19 182</td></tr>
-      <tr><td><span class="ru">Параллельная запись, 8 потоков</span><span class="en">Multithreaded insert, 8 threads</span></td><td>17 636</td><td>8 316</td><td class="best">22 157</td></tr>
-      <tr><td><span class="ru">Пакетный INSERT (200 строк × 40)</span><span class="en">Batched INSERT (200 rows × 40)</span></td><td class="best">298 936</td><td>162 166</td><td>215 926</td></tr>
-      <tr><td><span class="ru">Точечное чтение по ключу</span><span class="en">Point read by key</span></td><td class="best">43 779</td><td>11 049</td><td>17 565</td></tr>
-      <tr><td><span class="ru">Смешанная 80/20 (8 потоков)</span><span class="en">Mixed 80/20 (8 threads)</span></td><td class="best">20 411</td><td>8 403</td><td>17 985</td></tr>
-      <tr><td><span class="ru">SQL INSERT (3 000 строк)</span><span class="en">SQL INSERT (3 000 rows)</span></td><td class="best">24 986</td><td>4 003</td><td>16 811</td></tr>
-      <tr><td><span class="ru">SQL SELECT по PK (×1 500)</span><span class="en">SQL SELECT by PK (×1 500)</span></td><td>22 470</td><td>8 916</td><td class="best">23 638</td></tr>
-      <tr><td><span class="ru">Неверных значений при проверке</span><span class="en">Wrong values on verification</span></td><td class="best">0</td><td>0</td><td>0</td></tr>
-    </table>
-    <p class="note"><span class="ru">rows/s либо ops/s, чем больше — тем лучше. DNA-DB: <code>--sync strict</code> (fsync на каждый ack). MySQL: <code>innodb_flush_log_at_trx_commit=1</code>. PostgreSQL: <code>synchronous_commit=on</code>. Полная методика: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DB_COMPARISON_RU.md">DB_COMPARISON_RU.md</a>.</span>
-    <span class="en">rows/s or ops/s, higher is better. DNA-DB: <code>--sync strict</code> (fsync per ack). MySQL: <code>innodb_flush_log_at_trx_commit=1</code>. PostgreSQL: <code>synchronous_commit=on</code>. Full methodology: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DB_COMPARISON.md">DB_COMPARISON.md</a>.</span></p>
-
-    <h3><span class="ru">Движок v4.0.0-GA — быстрее ещё раз</span><span class="en">The v4.0.0-GA engine is faster still</span></h3>
-    <div class="v400">
-      <div class="cell"><div class="n">39 194 <small>ops/s</small></div><div class="t ru">запись по одной строке (p50 0,02 мс)</div><div class="t en">single-row insert (p50 0.02 ms)</div></div>
-      <div class="cell"><div class="n">308 423 <small>rows/s</small></div><div class="t ru">пакетная запись, батчи по 200</div><div class="t en">batched write, 200-row batches</div></div>
-      <div class="cell"><div class="n">35 493 <small>ops/s</small></div><div class="t ru">точечное чтение (p50 0,02 мс)</div><div class="t en">point read (p50 0.02 ms)</div></div>
-      <div class="cell"><div class="n">20 711 <small>ops/s</small></div><div class="t ru">смешанная 80/20, 8 потоков</div><div class="t en">mixed 80/20, 8 threads</div></div>
-      <div class="cell"><div class="n">33 023 <small>ops/s</small></div><div class="t ru">SQL INSERT (3 000 строк)</div><div class="t en">SQL INSERT (3,000 rows)</div></div>
-      <div class="cell"><div class="n">27 074 <small>ops/s</small></div><div class="t ru">SQL SELECT по PK (×1 500)</div><div class="t en">SQL SELECT by PK (×1,500)</div></div>
-    </div>
-    <p class="note"><span class="ru">Прогон v4.0.0 от 2026-10-31 выполнен на другой машине (8 потоков), поэтому напрямую с таблицей v3.5.0 не сопоставляется: та же методика <code>scripts/bench_compare.py</code>, числа MySQL/PostgreSQL в нём не участвуют. Сырые данные: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/bench_compare_results_v400_linux.json">bench_compare_results_v400_linux.json</a>.</span>
-    <span class="en">The v4.0.0 run dated 2026-10-31 used a different machine (8 threads), so it is not directly comparable to the v3.5.0 table: same <code>scripts/bench_compare.py</code> methodology, MySQL/PostgreSQL did not take part. Raw data: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/bench_compare_results_v400_linux.json">bench_compare_results_v400_linux.json</a>.</span></p>
-
-    <p style="margin-top:18px"><a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/reports/DB_COMPARISON_REPORT_v3.5.0_RU.pdf">📄 <span class="ru">Полный отчёт о сравнении (PDF, 13 стр., RU)</span><span class="en">Full comparison report (PDF, 13 pages, RU)</span></a></p>
+  <div class="lang on" data-lang="ru">
+    <h2>Бенчмарки</h2>
+    <p>Честно и с источником: точечные чтения — 34 261 ops/s (avg 0.029 ms, p99 0.040 ms) против MySQL 8.4 — 18 701 ops/s и PostgreSQL 17 — 23 743 ops/s; смешанная нагрузка — на уровне MySQL. Замеры — benchmark-раннер проекта (<code class="inline">--sync strict</code>, fsync WAL на каждый ack): <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/bench_compare_results_linux.json">docs/bench_compare_results_linux.json</a>.</p>
+  </div>
+  <div class="lang" data-lang="en">
+    <h2>Benchmarks</h2>
+    <p>Honestly, with a source: point reads — 34,261 ops/s (avg 0.029 ms, p99 0.040 ms) vs MySQL 8.4 — 18,701 ops/s and PostgreSQL 17 — 23,743 ops/s; mixed workload — on par with MySQL. Measured by the project's benchmark runner (<code class="inline">--sync strict</code>, fsync WAL per ack): <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/bench_compare_results_linux.json">docs/bench_compare_results_linux.json</a>.</p>
+  </div>
+  <div class="lang" data-lang="uk">
+    <h2>Бенчмарки</h2>
+    <p>Чесно й із джерелом: точкові читання — 34 261 ops/s (avg 0.029 ms, p99 0.040 ms) проти MySQL 8.4 — 18 701 ops/s і PostgreSQL 17 — 23 743 ops/s; змішане навантаження — на рівні MySQL. Виміри — benchmark-ранер проєкту (<code class="inline">--sync strict</code>, fsync WAL на кожен ack): <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/bench_compare_results_linux.json">docs/bench_compare_results_linux.json</a>.</p>
+  </div>
+  <div class="charts">
+    <figure><img src="assets/charts/throughput.png" alt="throughput chart" loading="lazy"><figcaption>Throughput · DNA-DB vs MySQL 8.4 vs PostgreSQL 17</figcaption></figure>
+    <figure><img src="assets/charts/latency.png" alt="latency chart" loading="lazy"><figcaption>Latency · avg / p50 / p95 / p99</figcaption></figure>
   </div>
 </section>
-
-
-<section id="mysql">
-  <div class="wrap">
-    <div class="kicker">MySQL wire</div>
-    <h2><span class="ru">Универсальный MySQL-адаптер: WordPress и WooCommerce работают без единой строчки своего кода</span><span class="en">The universal MySQL adapter: WordPress and WooCommerce run with zero code changes</span></h2>
-    <p class="lead"><span class="ru">Подкоманда <code>dna-db-core mysqld</code> слушает порт 3306 и говорит на протоколе MySQL 4.1: handshake v10, mysql_native_password, text и binary протоколы, COM_STMT_PREPARE/EXECUTE, multi-statement, реальные errno (1045/1062/1146/1054/1205). Любая CMS, фреймворк или драйвер — mysqli, PDO, PyMySQL, Connector/Py — подключаются как к обычному MySQL и работают с одним и тем же DNA-хранилищем. SQL от клиента транслируется в DNAQL на лету, ответы возвращаются в MySQL-формате.</span>
-    <span class="en">The <code>dna-db-core mysqld</code> subcommand listens on port 3306 and speaks the MySQL 4.1 wire protocol: handshake v10, mysql_native_password, text and binary resultsets, COM_STMT_PREPARE/EXECUTE, multi-statement, real errno (1045/1062/1146/1054/1205). Any CMS, framework or driver — mysqli, PDO, PyMySQL, Connector/Py — connects as to a regular MySQL server and works against the same DNA storage. Client SQL is translated to DNAQL on the fly, replies come back in MySQL format.</span></p>
-
-    <div class="v400">
-      <div class="cell"><div class="n">21 / 21</div><div class="t ru">артефактов установки WordPress 7.1.4 совпали с MariaDB побайтово (wp-cli, dbDelta, wp_authenticate)</div><div class="t en">WordPress 7.1.4 install artifacts match MariaDB byte-for-byte (wp-cli, dbDelta, wp_authenticate)</div></div>
-      <div class="cell"><div class="n">12 / 12</div><div class="t ru">артефактов заказа WooCommerce 11.2.1 (HPOS): итог 500.00, склад 10−2, кириллица, 0 SQL-ошибок на 48 таблицах</div><div class="t en">WooCommerce 11.2.1 (HPOS) order artifacts: total 500.00, stock 10−2, UTF-8 billing, 0 SQL errors across 48 tables</div></div>
-      <div class="cell"><div class="n">85 / 86</div><div class="t ru">дифференциальных запросов WP/Woo совпали с MariaDB 11.8.6 (1 — только строка VERSION())</div><div class="t en">WP/Woo differential queries match MariaDB 11.8.6 (the 1 diff is the VERSION() string only)</div></div>
-      <div class="cell"><div class="n">24 / 24</div><div class="t ru">security-проверок wire-поверхности: инъекции, auth, malformed-пакеты, живучесть</div><div class="t en">wire-surface security checks: injections, auth, malformed packets, liveness</div></div>
-    </div>
-
-    <h3><span class="ru">wp-config.php без плагинов и drop-in'ов</span><span class="en">wp-config.php with no plugins and no drop-ins</span></h3>
-<pre><span class="c"># один запуск — и DNA-DB выглядит как MySQL:</span>
-./dna-db-core mysqld --data-dir /var/lib/dnadb --port 3306 --wordpress --user wp:секрет
-
-<span class="c"># WordPress подключается штатным mysqli:</span>
-define( 'DB_NAME', 'wordpress' );
-define( 'DB_USER', 'wp' );
-define( 'DB_PASSWORD', 'секрет' );
-define( 'DB_HOST', '127.0.0.1:3306' );</pre>
-
-    <h3><span class="ru">Скорость и память: DNA-DB mysqld против MariaDB 11.8.6</span><span class="en">Speed &amp; RAM: DNA-DB mysqld vs MariaDB 11.8.6</span></h3>
-    <p class="note"><span class="ru">Одинаковый SQL через pymysql (text-протокол, как wpdb), одинаковая схема wp_posts/wp_options, 8 000 операций на фазу, одна машина. Методика: <code>scripts/cms_wire_bench.py</code>. Память — максимум RSS процесса демона в фазе.</span>
-    <span class="en">Identical SQL over pymysql (text protocol, like wpdb), identical wp_posts/wp_options schema, 8,000 ops per phase, same machine. Methodology: <code>scripts/cms_wire_bench.py</code>. Memory is the daemon's max RSS per phase.</span></p>
-    <table class="data">
-      <tr><th><span class="ru">Фаза</span><span class="en">Phase</span></th><th>DNA-DB mysqld</th><th>MariaDB 11.8.6</th><th><span class="ru">Отношение</span><span class="en">Ratio</span></th></tr>
-      <tr><td><span class="ru">INSERT по одной строке (autocommit)</span><span class="en">Single-row INSERT (autocommit)</span></td><td class="best">15 682 <small>ops/s</small></td><td>13 092 <small>ops/s</small></td><td class="best">×1,20</td></tr>
-      <tr><td><span class="ru">Пакетный INSERT (100 строк)</span><span class="en">Batched INSERT (100 rows)</span></td><td>125 083 <small>ops/s</small></td><td class="best">216 268 <small>ops/s</small></td><td>×0,58</td></tr>
-      <tr><td><span class="ru">SELECT по PK (×8 000)</span><span class="en">SELECT by PK (×8,000)</span></td><td>8 046 <small>ops/s</small></td><td class="best">8 889 <small>ops/s</small></td><td>×0,91</td></tr>
-      <tr><td><span class="ru">SELECT по вторичному индексу</span><span class="en">SELECT by secondary index</span></td><td class="best">8 647 <small>ops/s</small></td><td>8 290 <small>ops/s</small></td><td class="best">×1,04</td></tr>
-      <tr><td><span class="ru">UPDATE по PK (×8 000)</span><span class="en">UPDATE by PK (×8,000)</span></td><td>11 731 <small>ops/s</small></td><td class="best">12 611 <small>ops/s</small></td><td>×0,93</td></tr>
-      <tr><td><span class="ru">WordPress-микс (SELECT+UPSERT опций)</span><span class="en">WordPress mix (options SELECT+UPSERT)</span></td><td class="best">5 385 <small>ops/s</small></td><td>4 701 <small>ops/s</small></td><td class="best">×1,15</td></tr>
-      <tr><td><span class="ru">Память демона (пик RSS в фазах)</span><span class="en">Daemon RAM (peak RSS across phases)</span></td><td class="best">8–13 <small>MiB</small></td><td>118–123 <small>MiB</small></td><td class="best">~×10</td></tr>
-    </table>
-    <p class="note"><span class="ru">Сырые данные: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/cms-edition/docs/cms/wire_bench_results.json">wire_bench_results.json</a>. Безопасность wire-поверхности: <code>scripts/mysqlwire_security_test.py</code> — 24/24.</span>
-    <span class="en">Raw data: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/cms-edition/docs/cms/wire_bench_results.json">wire_bench_results.json</a>. Wire-surface security: <code>scripts/mysqlwire_security_test.py</code> — 24/24.</span></p>
-  </div>
-</section>
-
-<section id="resources">
-  <div class="wrap">
-    <div class="kicker">Resources</div>
-    <h2><span class="ru">Потребление ресурсов: память и диск</span><span class="en">Resource usage: RAM &amp; disk</span></h2>
-    <p class="lead"><span class="ru">Один и тот же детерминированный датасет во всех трёх СУБД — 100 000 и 1 000 000 строк (ключ + значение 160 байт, seed 42, как в основном бенчмарке), настройки по умолчанию у всех. Память — суммарный PSS всех процессов СУБД: разделяемая память делится пропорционально, поэтому PostgreSQL со своими shared_buffers учитывается честно. Диск — прирост каталога данных после корректной остановки, включая WAL и binlog. Оба масштаба измерены в одном прогоне GitHub Actions; между ними базы сбрасывались, а журналы усекались.</span>
-    <span class="en">The same deterministic dataset in all three DBMS — 100,000 and 1,000,000 rows (key + 160-byte value, seed 42, as in the main benchmark), default settings everywhere. Memory is the summed PSS of all DBMS processes: shared memory is split proportionally, so PostgreSQL with its shared_buffers is counted fairly. Disk is the data directory growth after a clean shutdown, including WAL and binlog. Both scales were measured in a single GitHub Actions run; between them the databases were dropped and the logs truncated.</span></p>
-
-    <div class="v400">
-      <div class="cell"><div class="n"><span class="ru">3,9×</span><span class="en">3.9×</span></div><div class="t ru">меньше RAM в пике, чем у MySQL, на 1 000 000 строк (127,6 против 503,5 MiB); на 100 000 строк — 5,9×</div><div class="t en">less peak RAM than MySQL at 1,000,000 rows (127.6 vs 503.5 MiB); 5.9× less at 100,000 rows</div></div>
-      <div class="cell"><div class="n"><span class="ru">297,9 <small>MiB</small></span><span class="en">297.9 <small>MiB</small></span></div><div class="t ru">диска за 1 000 000 строк после офлайн-компакции — −53 % к MySQL (635,4) и −46 % к PostgreSQL (556,4); до компакции — 535,5 MiB, тоже минимум из трёх</div><div class="t en">disk for 1,000,000 rows after the offline compaction — −53% vs MySQL (635.4) and −46% vs PostgreSQL (556.4); before compaction — 535.5 MiB, still the lowest of the three</div></div>
-      <div class="cell"><div class="n"><span class="ru">×1,8</span><span class="en">1.8×</span></div><div class="t ru">к полезным данным (164 MiB) после офлайн-компакции на 1 000 000 строк — RS(4+2) + WAL + индексы; до компакции ×3,3, у MySQL ×3,9, у PostgreSQL ×3,4</div><div class="t en">the raw payload (164 MiB) after the offline compaction at 1,000,000 rows — RS(4+2) + WAL + index overhead; ×3.3 before compaction, MySQL ×3.9, PostgreSQL ×3.4</div></div>
-    </div>
-
-    <h3><span class="ru">Сценарий 1: 100 000 строк, 4 000 чтений</span><span class="en">Scenario 1: 100,000 rows, 4,000 reads</span></h3>
-    <table class="data">
-      <tr><th><span class="ru">Метрика</span><span class="en">Metric</span></th><th>DNA-DB 4.0.0</th><th><span class="ru">DNA-DB после компакции</span><span class="en">DNA-DB after compaction</span></th><th>MySQL 8.0.46</th><th>PostgreSQL 16.15</th></tr>
-      <tr><td><span class="ru">RAM в покое (сумма PSS процессов)</span><span class="en">Idle RAM (sum of process PSS)</span></td><td><span class="ru">22,4</span><span class="en">22.4</span></td><td>—</td><td><span class="ru">376,7</span><span class="en">376.7</span></td><td class="best"><span class="ru">22,0</span><span class="en">22.0</span></td></tr>
-      <tr><td><span class="ru">RAM в пике — загрузка + точечные чтения</span><span class="en">Peak RAM — load + point reads</span></td><td><span class="ru">69,6</span><span class="en">69.6</span></td><td>—</td><td><span class="ru">410,1</span><span class="en">410.1</span></td><td class="best"><span class="ru">55,5</span><span class="en">55.5</span></td></tr>
-      <tr><td><span class="ru">Место на диске — прирост, MiB</span><span class="en">Disk growth, MiB</span></td><td class="best"><span class="ru">42,2</span><span class="en">42.2</span></td><td><span class="ru">29,8</span><span class="en">29.8</span></td><td><span class="ru">59,1</span><span class="en">59.1</span></td><td><span class="ru">56,1</span><span class="en">56.1</span></td></tr>
-    </table>
-
-    <div class="chart-grid">
-      <figure><img src="assets/charts/ram_resources.png" alt="RAM usage, 100k rows"><figcaption><span class="ru">Память: сумма PSS процессов СУБД — в покое и в пике (100 000 строк)</span><span class="en">RAM: sum of DBMS process PSS — idle vs peak (100,000 rows)</span></figcaption></figure>
-      <figure><img src="assets/charts/disk_footprint.png" alt="Disk footprint, 100k rows"><figcaption><span class="ru">Диск: прирост каталога данных после чистой остановки (100 000 строк)</span><span class="en">Disk: data directory growth after a clean shutdown (100,000 rows)</span></figcaption></figure>
-    </div>
-
-    <h3><span class="ru">Сценарий 2: 1 000 000 строк, 20 000 чтений</span><span class="en">Scenario 2: 1,000,000 rows, 20,000 reads</span></h3>
-    <table class="data">
-      <tr><th><span class="ru">Метрика</span><span class="en">Metric</span></th><th>DNA-DB 4.0.0</th><th><span class="ru">DNA-DB после компакции</span><span class="en">DNA-DB after compaction</span></th><th>MySQL 8.0.46</th><th>PostgreSQL 16.15</th></tr>
-      <tr><td><span class="ru">RAM в покое (сумма PSS процессов)</span><span class="en">Idle RAM (sum of process PSS)</span></td><td class="best"><span class="ru">22,5</span><span class="en">22.5</span></td><td>—</td><td><span class="ru">388,7</span><span class="en">388.7</span></td><td><span class="ru">22,9</span><span class="en">22.9</span></td></tr>
-      <tr><td><span class="ru">RAM в пике — загрузка + точечные чтения</span><span class="en">Peak RAM — load + point reads</span></td><td class="best"><span class="ru">127,6</span><span class="en">127.6</span></td><td>—</td><td><span class="ru">503,5</span><span class="en">503.5</span></td><td><span class="ru">166,5</span><span class="en">166.5</span></td></tr>
-      <tr><td><span class="ru">Место на диске — прирост, MiB</span><span class="en">Disk growth, MiB</span></td><td class="best"><span class="ru">535,5</span><span class="en">535.5</span></td><td><span class="ru">297,9</span><span class="en">297.9</span></td><td><span class="ru">635,4</span><span class="en">635.4</span></td><td><span class="ru">556,4</span><span class="en">556.4</span></td></tr>
-    </table>
-
-    <div class="chart-grid">
-      <figure><img src="assets/charts/ram_resources_1m.png" alt="RAM usage, 1M rows"><figcaption><span class="ru">Память: сумма PSS процессов СУБД — в покое и в пике (1 000 000 строк)</span><span class="en">RAM: sum of DBMS process PSS — idle vs peak (1,000,000 rows)</span></figcaption></figure>
-      <figure><img src="assets/charts/disk_footprint_1m.png" alt="Disk footprint, 1M rows"><figcaption><span class="ru">Диск: прирост каталога данных после чистой остановки (1 000 000 строк)</span><span class="en">Disk: data directory growth after a clean shutdown (1,000,000 rows)</span></figcaption></figure>
-    </div>
-
-    <p class="note"><span class="ru">Всё в MiB, меньше — лучше. Методика: пик — максимум суммы PSS при опросе каждые 50 мс во время загрузки (одиночные вставки, ack на каждую) и точечных чтений — 4 000 чтений на 100 000 строк, 20 000 на 1 000 000; диск — от пустого сервера к загруженному после корректной остановки: у MySQL в каталоге лежат binlog и undo, у PostgreSQL — WAL, у DNA-DB — WAL и сегменты RS(4+2). «После компакции» — офлайн-компакция DNA-DB (<code>dna-db-core compact</code>: checkpoint + слияние всех сегментов в один, удаление затёртых версий и использованных надгробий); для MySQL/PostgreSQL аналогичной офлайн-компакции в замере нет. Оба масштаба — один прогон GitHub Actions, ubuntu-24.04: MySQL 8.0.46 и PostgreSQL 16.15 из apt, DNA-DB 4.0.0 (<code>--sync strict</code>); между масштабами базы удалялись, binlog усекался (RESET MASTER), PostgreSQL перезапускался — baseline каждого замера чистый. Сырые данные: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/resources_compare_linux.json">resources_compare_linux.json</a> (100k) и <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/resources_compare_linux_1m.json">resources_compare_linux_1m.json</a> (1M); воспроизведение: Actions → «Resources (RAM &amp; disk)», скрипт <code>scripts/measure_resources.py</code>.</span>
-    <span class="en">All values in MiB, lower is better. Methodology: peak = max of the PSS sum sampled every 50 ms during the load (single inserts, ack per row) plus point reads — 4,000 reads at 100,000 rows, 20,000 at 1,000,000; disk = from an empty server to the loaded one after a clean shutdown — MySQL keeps binlog and undo files in the directory, PostgreSQL keeps WAL, DNA-DB keeps WAL and RS(4+2) segments. “After compaction” = the DNA-DB offline compaction (<code>dna-db-core compact</code>: checkpoint + merging all segments into one, dropping shadowed versions and consumed tombstones); no equivalent offline compaction was measured for MySQL/PostgreSQL. Both scales in one GitHub Actions run, ubuntu-24.04: MySQL 8.0.46 and PostgreSQL 16.15 from apt, DNA-DB 4.0.0 (<code>--sync strict</code>); between the scales the databases were dropped, the binlog truncated (RESET MASTER) and PostgreSQL restarted, so each measurement starts from a clean baseline. Raw data: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/resources_compare_linux.json">resources_compare_linux.json</a> (100k) and <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/resources_compare_linux_1m.json">resources_compare_linux_1m.json</a> (1M); reproduce via Actions → “Resources (RAM &amp; disk)”, script <code>scripts/measure_resources.py</code>.</span></p>
-  </div>
-</section>
-
-<section id="charts">
-  <div class="wrap">
-    <div class="kicker">Charts</div>
-    <h2><span class="ru">Графики (прогон v3.5.0, та же машина)</span><span class="en">Charts (v3.5.0 run, same machine)</span></h2>
-    <p class="lead"><span class="ru">Пять диаграмм из полного отчёта: пропускная способность, задержки, масштабирование, ускорение относительно MySQL/PostgreSQL и соответствие SQL. Клик — увеличение.</span>
-    <span class="en">Five diagrams from the full report: throughput, latency, scaling, speed-up vs MySQL/PostgreSQL and SQL conformance. Click to zoom.</span></p>
-    <div class="chart-grid">
-      <figure><img src="assets/charts/throughput.png" alt="Throughput by phase"><figcaption><span class="ru">Пропускная способность по фазам нагрузки</span><span class="en">Throughput by workload phase</span></figcaption></figure>
-      <figure><img src="assets/charts/latency.png" alt="Latency"><figcaption><span class="ru">Задержки точечных чтений и SQL-запросов</span><span class="en">Point-read and SQL query latency</span></figcaption></figure>
-      <figure><img src="assets/charts/scaling.png" alt="Scaling"><figcaption><span class="ru">Масштабирование при росте нагрузки</span><span class="en">Scaling as the workload grows</span></figcaption></figure>
-      <figure><img src="assets/charts/speedup.png" alt="Speedup"><figcaption><span class="ru">Ускорение относительно MySQL 8.4.6 и PostgreSQL 17.11</span><span class="en">Speed-up vs MySQL 8.4.6 and PostgreSQL 17.11</span></figcaption></figure>
-      <figure><img src="assets/charts/sql_conformance.png" alt="SQL conformance"><figcaption><span class="ru">SQL-соответствие: 32 проверки, 0 несовпадений (v4.0: RIGHT/FULL JOIN, UNION, CTE, UPSERT, оконные)</span><span class="en">SQL conformance: 32 checks, 0 mismatches (v4.0 adds RIGHT/FULL JOIN, UNION, CTE, UPSERT, window functions)</span></figcaption></figure>
-    </div>
-  </div>
-</section>
-
-<section id="tests">
-  <div class="wrap">
-    <div class="kicker">Testing</div>
-    <h2><span class="ru">Полная батарея тестов — всё зелёное</span><span class="en">Full test battery — all green</span></h2>
-    <div class="test-grid">
-      <div class="test"><div class="ok">215 / 215</div><h4>cargo test --release</h4><p class="ru">184 unit + 32 SQL-фичи + 13 recovery + Raft + tiering + pgwire.</p><p class="en">184 unit + 32 SQL features + 13 recovery + Raft + tiering + pgwire.</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/TEST_RESULTS_RU.md">TEST_RESULTS_RU.md</a></div>
-      <div class="test"><div class="ok">32 / 32</div><h4><span class="ru">SQL-соответствие</span><span class="en">SQL conformance</span></h4><p class="ru">Канонический прогон: 0 unsupported, 0 mismatch, 0 error — включая RIGHT/FULL JOIN, UNION, CTE, UPSERT, оконные функции.</p><p class="en">Canonical run: 0 unsupported, 0 mismatch, 0 error — incl. RIGHT/FULL JOIN, UNION, CTE, UPSERT, window functions.</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/SQL_FEATURES_RU.md">SQL_FEATURES_RU.md</a></div>
-      <div class="test"><div class="ok">0 из 123 408</div><h4>kill -9 durability</h4><p class="ru">Записей потеряно или испорчено после SIGKILL: ноль из 123 408 подтверждённых — WAL replay и ремонт torn-write восстановили всё до последней записи. Ноль здесь — идеальный результат (см. KILL9-отчёт: Missing: 0, Corrupt: 0).</p><p class="en">Records lost or corrupted after SIGKILL: zero out of 123,408 acknowledged — WAL replay and torn-write repair recovered every last one. Zero here is the perfect result (see the KILL9 report: Missing: 0, Corrupt: 0).</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/KILL9_TEST_RESULT_v350.txt">KILL9_TEST_RESULT_v350.txt</a></div>
-      <div class="test"><div class="ok">3 / 3</div><h4><span class="ru">Chaos и самовосстановление</span><span class="en">Chaos &amp; self-healing</span></h4><p class="ru">60 повреждённых секторов офлайн и на живом сервере, 300 000 проверок ключей, 0 потерь; пере-повреждение честно помечено UNREPAIRABLE.</p><p class="en">60 damaged sectors offline and under a live server, 300,000 key verifications, 0 losses; over-damage honestly reported UNREPAIRABLE.</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/chaos_results_v350.txt">chaos_results_v350.txt</a></div>
-      <div class="test"><div class="ok">15 / 15</div><h4><span class="ru">Живой smoke протокола</span><span class="en">Live protocol smoke</span></h4><p class="ru">Аутентификация, pre-auth guard, CRUD, кадры 1 MiB, SQL/DnaQL, checkpoint, восстановление после kill.</p><p class="en">Auth, pre-auth guard, CRUD, 1 MiB frames, SQL/DnaQL, checkpoint, hard-kill recovery.</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/smoke_test_results_v350.txt">smoke_test_results_v350.txt</a></div>
-      <div class="test"><div class="ok">12 / 12</div><h4><span class="ru">Security smoke v3.5</span><span class="en">Security smoke v3.5</span></h4><p class="ru">Случайный bootstrap, лимит глубины парсера, slowloris-дедлайн, отказ вторых instance и doctor на живой БД.</p><p class="en">Random bootstrap, parser depth limit, slowloris deadline, second-instance &amp; live-doctor refusals.</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/security_smoke_v350.txt">security_smoke_v350.txt</a></div>
-      <div class="test"><div class="ok">8 / 8</div><h4><span class="ru">pgwire E2E (сырой клиент)</span><span class="en">pgwire E2E (raw client)</span></h4><p class="ru">Handshake, VERSION(), DDL/DML, SELECT, оконные функции через pgwire, NULL, ErrorResponse, BEGIN/ROLLBACK/COMMIT.</p><p class="en">Handshake, VERSION(), DDL/DML, SELECT, window functions over pgwire, NULL, ErrorResponse, BEGIN/ROLLBACK/COMMIT.</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/tests/test_pgwire_client.py">tests/test_pgwire_client.py</a></div>
-      <div class="test"><div class="ok">MATCH 33/33</div><h4><span class="ru">E2E с реальными CMS</span><span class="en">Real-CMS E2E</span></h4><p class="ru">WordPress 7.1.4 (wp-cli) 21/21 и WooCommerce 11.2.1 (HPOS) 12/12 артефактов через штатный mysqli на порт 3306 — идентично MariaDB.</p><p class="en">WordPress 7.1.4 (wp-cli) 21/21 and WooCommerce 11.2.1 (HPOS) 12/12 artifacts over stock mysqli on port 3306 — identical to MariaDB.</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/cms-edition/docs/cms/E2E_WP_MYSQLWIRE_REPORT.md">E2E_WP_MYSQLWIRE_REPORT.md</a></div>
-      <div class="test"><div class="ok">24 / 24</div><h4><span class="ru">MySQL wire security</span><span class="en">MySQL wire security</span></h4><p class="ru">SQL-инъекции через параметры, brute force, malformed-пакеты, stacked queries, errno-проброс — сервер жив и данные целы.</p><p class="en">Parameterized SQL injection, brute force, malformed packets, stacked queries, errno propagation — server alive, data intact.</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/cms-edition/docs/cms/MYSQLWIRE_SECURITY_REPORT.md">MYSQLWIRE_SECURITY_REPORT.md</a></div>
-      <div class="test"><div class="ok">1,05 <small style="font-size:13px">c</small></div><h4><span class="ru">Raft failover</span><span class="en">Raft failover</span></h4><p class="ru">3 ноды: выборы, репликация 3/3, отказ лидера — новый лидер за 1,05 c (SLA &lt; 2 c), ноль потерь закоммиченных записей.</p><p class="en">3 nodes: elections, 3/3 replication, leader loss — new leader in 1.05 s (SLA &lt; 2 s), zero loss of committed writes.</p><a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/tests/raft_cluster.rs">tests/raft_cluster.rs</a></div>
-    </div>
-  </div>
-</section>
-
-<section id="shots">
-  <div class="wrap">
-    <div class="kicker">Screenshots</div>
-    <h2><span class="ru">Админ-панель</span><span class="en">Admin panel</span></h2>
-    <div class="shots">
-      <figure class="shot"><img src="assets/screenshots/panel-01-login.png" alt="login"><figcaption><span class="ru">Вход: Argon2id, lockout по IP/логину</span><span class="en">Login: Argon2id, per-IP/username lockout</span></figcaption></figure>
-      <figure class="shot"><img src="assets/screenshots/panel-02-dashboard.png" alt="dashboard"><figcaption><span class="ru">Дашборд: KPI движка и диагностика HEALTH</span><span class="en">Dashboard: engine KPIs and HEALTH diagnostics</span></figcaption></figure>
-      <figure class="shot"><img src="assets/screenshots/panel-03-tables.png" alt="tables"><figcaption><span class="ru">Таблицы: просмотр данных и индексы</span><span class="en">Tables: data browser and indexes</span></figcaption></figure>
-      <figure class="shot"><img src="assets/screenshots/panel-04-sql-console.png" alt="sql console"><figcaption><span class="ru">SQL-консоль: JOIN с планом запроса</span><span class="en">SQL console: JOIN with query plan</span></figcaption></figure>
-      <figure class="shot"><img src="assets/screenshots/panel-05-dnaql.png" alt="dnaql console"><figcaption><span class="ru">DnaQL-консоль: GC_CONTENT и MELTING_TEMP</span><span class="en">DnaQL console: GC_CONTENT &amp; MELTING_TEMP</span></figcaption></figure>
-      <figure class="shot"><img src="assets/screenshots/panel-06-row-editor.png" alt="row editor"><figcaption><span class="ru">Редактор строки с генерацией UPDATE</span><span class="en">Row editor with generated UPDATE</span></figcaption></figure>
-    </div>
-  </div>
-</section>
-
-<section id="guide" class="guide">
-  <div class="wrap">
-    <div class="kicker">Guide</div>
-    <h2><span class="ru">Руководство: от нуля до кластера</span><span class="en">Guide: from zero to a cluster</span></h2>
-
-    <h3><span class="num">1.</span><span class="ru">Сборка и первый запуск</span><span class="en">Build and first run</span></h3>
-<pre><span class="c"># Rust 1.75+</span>
-git clone https://github.com/nsmykh70-creator/dna-db-core.git
-cd dna-db-core &amp;&amp; cargo build --release
-
-<span class="c"># запуск: TCP-протокол на 9999, веб-панель на 8080</span>
-./target/release/dna-db-core serve --data-dir ./dna_data --port 9999 --admin-port 8080
-<span class="c"># панель: https://127.0.0.1:8080/ — TLS включён всегда,</span>
-<span class="c"># пароль администратора генерируется случайно и печатается один раз</span></pre>
-
-    <h3><span class="num">2.</span><span class="ru">Подключение клиентов</span><span class="en">Connecting clients</span></h3>
-<pre><span class="c"># CLI shell поверх TLS (самоподписанный сертификат сервера):</span>
-./target/release/dna-db-core shell --tls-ca ./dna_data/tls/cert.pem
-
-<span class="c"># psql и любой PG-драйвер — через pgwire (PostgreSQL Wire Protocol v3):</span>
-./target/release/dna-db-core serve --data-dir ./dna_data --admin-port 8080 --pgwire-port 5432
-psql "host=127.0.0.1 port=5432 user=admin dbname=dna" -c "SELECT VERSION();"</pre>
-
-
-    <h3><span class="num">3.</span><span class="ru">MySQL-режим: сайт на WordPress за 3 команды</span><span class="en">MySQL mode: a WordPress site in 3 commands</span></h3>
-<pre><span class="c"># 1) запустить DNA-DB как MySQL-сервер на :3306</span>
-./dna-db-core mysqld --data-dir /var/lib/dnadb --port 3306 --wordpress --user wp:секрет
-
-<span class="c"># 2) в wp-config.php указать DB_HOST 127.0.0.1:3306 (см. секцию MySQL-режима)</span>
-<span class="c"># 3) установить WordPress штатно — dbDelta, wp-cli и плагины работают как есть</span>
-wp core install --url=http://example.com --admin_user=admin --skip-email
-
-<span class="c"># любой MySQL-клиент тоже работает:</span>
-mysql -h 127.0.0.1 -P 3306 -u wp -p -e "SELECT CONCAT(UPPER('днк'), '-', LOWER('ТЕСТ'));"</pre>
-    <p class="note"><span class="ru">Пошаговое руководство: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/cms-edition/docs/CMS_MYSQLWIRE_GUIDE_RU.md">docs/CMS_MYSQLWIRE_GUIDE_RU.md</a></span><span class="en">Step-by-step guide: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/cms-edition/docs/CMS_MYSQLWIRE_GUIDE_RU.md">docs/CMS_MYSQLWIRE_GUIDE_RU.md</a></span></p>
-
-    <h3><span class="num">4.</span><span class="ru">SQL, который теперь поддерживается полностью</span><span class="en">SQL now fully supported</span></h3>
-<pre><span class="c">-- CTE + JOIN</span>
-WITH top AS (SELECT dept, COUNT(*) AS n FROM users GROUP BY dept)
-SELECT u.name, t.n FROM users u JOIN top t ON u.dept = t.dept;
-
-<span class="c">-- RIGHT / FULL OUTER JOIN</span>
-SELECT name, total FROM users RIGHT JOIN orders ON users.id = orders.uid;
-SELECT name, total FROM users FULL OUTER JOIN orders ON users.id = orders.uid;
-
-<span class="c">-- UNION и оконные функции</span>
-SELECT dept FROM users WHERE id = 1 UNION SELECT dept FROM users WHERE id = 2;
-SELECT name, RANK() OVER (PARTITION BY dept ORDER BY total DESC) FROM users;
-
-<span class="c">-- UPSERT и транзакция (один атомарный WAL-кадр на COMMIT)</span>
-INSERT INTO kv (k, v) VALUES ('chr1', 3001) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v;
-BEGIN;
-UPDATE accounts SET bal = bal - 100 WHERE id = 1;
-UPDATE accounts SET bal = bal + 100 WHERE id = 2;
-COMMIT;</pre>
-
-    <h3><span class="num">5.</span><span class="ru">DnaQL — запросы к последовательностям</span><span class="en">DnaQL — sequence queries</span></h3>
-<pre><span class="c">-- анализ и реверс-комплемент</span>
-ANALYZE SEQUENCE 'CGCGCGATCGATCGCGC' |> REV_COMP();
-
-<span class="c">-- джойн двух хромосом по комплементарным ID</span>
-FROM chr_a |> LINK chr_b VIA COMPLEMENT(b_id) |> EMIT *;</pre>
-    <p class="note"><span class="ru">Полная грамматика: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DNAQL_SPEC.md">DNAQL_SPEC.md</a>, руководство: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DNAQL_MANUAL_RU.md">DNAQL_MANUAL_RU.md</a></span><span class="en">Full grammar: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DNAQL_SPEC.md">DNAQL_SPEC.md</a></span></p>
-
-    <h3><span class="num">6.</span><span class="ru">Raft-кластер из трёх нод</span><span class="en">A three-node Raft cluster</span></h3>
-<pre><span class="c"># три терминала (id уникален, каждый со своим data-dir):</span>
-./target/release/dna-db-core cluster --id 0 --port 9500 --data-dir ./dna_node0 \
-  --peers 0=127.0.0.1:9500,1=127.0.0.1:9501,2=127.0.0.1:9502
-./target/release/dna-db-core cluster --id 1 --port 9501 --data-dir ./dna_node1 \
-  --peers 0=127.0.0.1:9500,1=127.0.0.1:9501,2=127.0.0.1:9502
-./target/release/dna-db-core cluster --id 2 --port 9502 --data-dir ./dna_node2 \
-  --peers 0=127.0.0.1:9500,1=127.0.0.1:9501,2=127.0.0.1:9502
-
-<span class="c"># запись принимается лидером; при его отказе новый лидер выбирается за &lt;2 c,</span>
-<span class="c"># не-лидер отвечает NOT_LEADER с адресом текущего.</span></pre>
-
-    <h3><span class="num">7.</span><span class="ru">Мониторинг, тиринг, PITR</span><span class="en">Monitoring, tiering, PITR</span></h3>
-<pre><span class="c"># Prometheus-метрики (панель-порт):</span>
-curl -k https://127.0.0.1:8080/metrics | head
-
-<span class="c"># консистентный снапшот и восстановление на момент времени:</span>
-./target/release/dna-db-core pitr --data-dir ./dna_data --target ./snaps/t1
-./target/release/dna-db-core pitr --restore --data-dir ./dna_data --target ./snaps/t1
-
-<span class="c"># ротация ключа шифрования без простоя (включая зеркало Strand B):</span>
-./target/release/dna-db-core rotate-key --data-dir ./dna_data \
-  --new-key-file /secure/dna-new.key --mirror-dir /mnt/dna_mirror</pre>
-
-    <h3><span class="num">8.</span><span class="ru">Проверка всего этого у себя</span><span class="en">Verify it yourself</span></h3>
-<pre>cargo test --release          <span class="c"># 215 тестов</span>
-python3 scripts/smoke_test.py <span class="c"># живой smoke протокола</span>
-python3 scripts/chaos_test.py <span class="c"># хаос-тест самовосстановления</span>
-python3 scripts/bench_compare.py <span class="c"># трёхсторонний бенчмарк (нужны MySQL/PG)</span></pre>
-    <p class="note"><span class="ru">Полное описание сервера, TLS, ACL и протокола: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/README_RU.md">README_RU.md</a> · <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/PROTOCOL.md">PROTOCOL.md</a></span><span class="en">Full server, TLS, ACL and protocol reference: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/README.md">README.md</a> · <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/PROTOCOL.md">PROTOCOL.md</a></span></p>
-  </div>
-</section>
-
-<section id="docs">
-  <div class="wrap">
-    <div class="kicker">Documentation</div>
-    <h2><span class="ru">Документация</span><span class="en">Documentation</span></h2>
-    <div class="docs-grid">
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/README.md"><b>README (EN)</b><span class="ru">Обзор, безопасность, запуск</span><span class="en">Overview, security, quick start</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/README_RU.md"><b>README (RU)</b><span class="ru">Обзор, безопасность, запуск</span><span class="en">Обзор, безопасность, запуск</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/cms-edition/docs/CMS_MYSQLWIRE_GUIDE_RU.md"><b>CMS_MYSQLWIRE_GUIDE (RU)</b><span class="ru">Пошаговое руководство: MySQL-режим, WP/Woo, systemd, безопасность</span><span class="en">Step-by-step: MySQL mode, WP/Woo, systemd, security</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DNAQL_SPEC.md"><b>DNAQL_SPEC.md</b><span class="ru">Грамматика и пайплайны DnaQL</span><span class="en">DnaQL grammar &amp; pipelines</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DNAQL_MANUAL_RU.md"><b>DNAQL_MANUAL (RU)</b><span class="ru">Руководство по DnaQL</span><span class="en">DnaQL manual</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/SQL_MANUAL.md"><b>SQL_MANUAL.md</b><span class="ru">SQL-подмножество движка</span><span class="en">Engine SQL subset</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/SQL_FEATURES_RU.md"><b>SQL_FEATURES (RU)</b><span class="ru">32 проверки соответствия SQL</span><span class="en">32 SQL conformance checks</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/PROTOCOL.md"><b>PROTOCOL.md</b><span class="ru">Бинарный TCP-протокол</span><span class="en">Binary TCP protocol</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/BENCHMARKS.md"><b>BENCHMARKS.md</b><span class="ru">Все прогоны и методики</span><span class="en">All runs and methodologies</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DB_COMPARISON_RU.md"><b>DB_COMPARISON (RU)</b><span class="ru">Методика бенчмарка против MySQL/PG</span><span class="en">MySQL/PG benchmark methodology</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/reports/DB_COMPARISON_REPORT_v3.5.0_RU.pdf"><b>📄 Отчёт PDF (RU)</b><span class="ru">13-страничное сравнение с таблицами и графиками</span><span class="en">13-page comparison with tables and charts</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/TEST_RESULTS_RU.md"><b>TEST_RESULTS (RU)</b><span class="ru">Полная батарея тестов</span><span class="en">Full test battery</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/SECURITY_RU.md"><b>SECURITY (RU)</b><span class="ru">Модель угроз и безопасность</span><span class="en">Threat model &amp; security</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/RELEASE_NOTES_v4.0.0.md"><b>RELEASE_NOTES v4.0.0</b><span class="ru">Что вошло в GA-релиз</span><span class="en">What shipped in the GA release</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/CHANGELOG.md"><b>CHANGELOG.md</b><span class="ru">История изменений</span><span class="en">Change history</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/ROADMAP_RU.md"><b>ROADMAP (RU)</b><span class="ru">Планы развития</span><span class="en">Roadmap</span></a>
-      <a class="doc" href="https://github.com/nsmykh70-creator/dna-db-core"><b>GitHub ↗</b><span class="ru">Исходный код, issues, releases</span><span class="en">Source, issues, releases</span></a>
-    </div>
-  </div>
-</section>
+</main>
 
 <footer>
   <div class="wrap">
-    <div class="f1">🧬 <b style="color:var(--text)">DNA-DB Enterprise v4.0.0-GA</b> · <span class="ru">единый бинарник: SQL 32/32, pgwire, Raft, S3-тиринг, PITR, Prometheus, Kubernetes</span><span class="en">a single binary: SQL 32/32, pgwire, Raft, S3 tiering, PITR, Prometheus, Kubernetes</span></div>
-    <div>AGPL-3.0 / Apache-2.0 · rustls TLS 1.3 · Argon2id · XChaCha20-Poly1305 · Reed–Solomon RS(4+2)</div>
+    <div class="cols">
+      <div>
+        <b>DNA-DB Enterprise v4.3.0</b>
+        <div class="small">© 2026 · AGPL-3.0 / Apache-2.0</div>
+      </div>
+      <div class="small">
+        <a href="https://github.com/nsmykh70-creator/dna-db-core">GitHub</a> ·
+        <a href="https://github.com/nsmykh70-creator/dna-db-core/releases/tag/v4.3.0">Release v4.3.0</a> ·
+        <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/SQL_MANUAL_RU.md">SQL_MANUAL</a> ·
+        <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DNAQL_MANUAL_RU.md">DNAQL_MANUAL</a> ·
+        <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/CMS_EDITION_RU.md">CMS_EDITION</a> ·
+        <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/WP_MIGRATION_3STEPS_RU.md">WP migration</a>
+      </div>
+      <div class="small">RU · EN · UA — переключатель языков в шапке / in the header / у шапці</div>
+    </div>
   </div>
 </footer>
 
-<div id="lb"><img id="lb-img" src="" alt=""></div>
-
 <script>
-// language toggle (RU default)
-var btn = document.getElementById('lang');
-function setLang(l){
-  document.documentElement.lang = l;
-  btn.textContent = (l === 'ru') ? 'EN' : 'RU';
-  try { localStorage.setItem('dnadb_lang', l); } catch(e){}
-}
-btn.addEventListener('click', function(){
-  setLang(document.documentElement.lang === 'ru' ? 'en' : 'ru');
-});
-try { var saved = localStorage.getItem('dnadb_lang'); if (saved) setLang(saved); } catch(e){}
+(function(){
+  'use strict';
+  var TITLES={
+    ru:'DNA-DB Enterprise v4.3.0 — ДНК-СУБД с MySQL/PostgreSQL-совместимостью',
+    en:'DNA-DB Enterprise v4.3.0 — DNA-principle DBMS with MySQL/PostgreSQL compatibility',
+    uk:'DNA-DB Enterprise v4.3.0 — ДНК-СУБД із MySQL/PostgreSQL-сумісністю'
+  };
+  var NAVI18N={
+    ru:{nav_features:'Возможности',nav_start:'Запуск',nav_migration:'Миграция',nav_bench:'Бенчмарки'},
+    en:{nav_features:'Features',nav_start:'Run',nav_migration:'Migration',nav_bench:'Benchmarks'},
+    uk:{nav_features:'Можливості',nav_start:'Запуск',nav_migration:'Міграція',nav_bench:'Бенчмарки'}
+  };
+  function setLang(l){
+    document.querySelectorAll('.lang').forEach(function(el){
+      el.classList.toggle('on', el.getAttribute('data-lang')===l);
+    });
+    document.querySelectorAll('.lang-sw button').forEach(function(b){
+      b.classList.toggle('on', b.getAttribute('data-lang')===l);
+    });
+    document.documentElement.setAttribute('lang', l);
+    document.title=TITLES[l]||TITLES.ru;
+    var n=NAVI18N[l]||NAVI18N.ru;
+    Object.keys(n).forEach(function(k){
+      var el=document.querySelector('[data-i18n="'+k+'"]');
+      if(el) el.textContent=n[k];
+    });
+    try{localStorage.setItem('dnadb-lang',l);}catch(e){}
+  }
+  document.querySelectorAll('.lang-sw button').forEach(function(b){
+    b.addEventListener('click', function(){ setLang(b.getAttribute('data-lang')); });
+  });
+  var saved=null;
+  try{saved=localStorage.getItem('dnadb-lang');}catch(e){}
+  if(!saved){
+    var nav=(navigator.language||'ru').toLowerCase();
+    saved = nav.indexOf('uk')===0 ? 'uk' : (nav.indexOf('ru')===0||nav.indexOf('be')===0||nav.indexOf('kk')===0) ? 'ru' : 'en';
+  }
+  setLang(saved);
 
-// theme toggle (light by default, dark optional)
-var tbtn = document.getElementById('theme');
-function setTheme(t){
-  document.documentElement.setAttribute('data-theme', t === 'dark' ? 'dark' : 'light');
-  tbtn.textContent = (t === 'dark') ? '☀️' : '🌙';
-  try { localStorage.setItem('dnadb_theme', t); } catch(e){}
-}
-tbtn.addEventListener('click', function(){
-  setTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
-});
-try { var savedTheme = localStorage.getItem('dnadb_theme'); setTheme(savedTheme === 'dark' ? 'dark' : 'light'); } catch(e){ setTheme('light'); }
+  // theme
+  var tBtn=document.getElementById('themeBtn');
+  function setTheme(t){
+    document.documentElement.setAttribute('data-theme', t);
+    try{localStorage.setItem('dnadb-theme',t);}catch(e){}
+  }
+  var savedT=null;
+  try{savedT=localStorage.getItem('dnadb-theme');}catch(e){}
+  if(!savedT){
+    savedT=window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  setTheme(savedT);
+  if(tBtn) tBtn.addEventListener('click', function(){
+    setTheme(document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark');
+  });
 
-// lightbox for screenshots and charts
-var lb = document.getElementById('lb'), lbImg = document.getElementById('lb-img');
-document.querySelectorAll('.shot img, .chart-grid img').forEach(function(img){
-  img.addEventListener('click', function(){ lbImg.src = img.src; lb.classList.add('open'); });
-});
-lb.addEventListener('click', function(){ lb.classList.remove('open'); });
-document.addEventListener('keydown', function(e){ if (e.key === 'Escape') lb.classList.remove('open'); });
+  // tabs (buttons may exist in every language; panes are shared)
+  document.querySelectorAll('[data-tab]').forEach(function(b){
+    b.addEventListener('click', function(){
+      var key=b.getAttribute('data-tab');
+      document.querySelectorAll('[data-tab="'+key+'"]').forEach(function(x){x.classList.add('on');});
+      document.querySelectorAll('.tabbtn').forEach(function(x){
+        if(x.getAttribute('data-tab')!==key) x.classList.remove('on');
+      });
+      document.querySelectorAll('.tabpane').forEach(function(p){
+        p.classList.toggle('on', p.id===key);
+      });
+    });
+  });
+
+  // copy buttons on code blocks
+  document.querySelectorAll('pre').forEach(function(pre){
+    var btn=document.createElement('button');
+    btn.className='copybtn'; btn.type='button'; btn.textContent='copy';
+    btn.addEventListener('click', function(){
+      var txt=pre.querySelector('code') ? pre.querySelector('code').innerText : pre.innerText;
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(txt).then(function(){btn.textContent='ok';});
+      }
+      setTimeout(function(){btn.textContent='copy';},1200);
+    });
+    pre.appendChild(btn);
+  });
+})();
 </script>
 </body>
 </html>
