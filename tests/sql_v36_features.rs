@@ -9,11 +9,13 @@ use dna_db_core::sql_engine::{SqlEngine, SqlTxBuffer};
 use dna_db_core::relational::Value;
 use dna_db_core::wal::SyncMode;
 use std::sync::Arc;
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn cfg() -> EngineConfig {
     EngineConfig {
         dir_path: std::env::temp_dir().join(format!(
-            "dna_sqlv36_{}_{}",
+            "dna_sqlv36_{}_{}_{}",
             std::process::id(),
+            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

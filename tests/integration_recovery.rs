@@ -6,11 +6,13 @@ use dna_db_core::engine::{Engine, EngineConfig};
 use dna_db_core::wal::{SyncMode, WalOp};
 use std::path::PathBuf;
 
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn tempdir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
-        "dna_it_{}_{}_{}",
+        "dna_it_{}_{}_{}_{}",
         name,
         std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

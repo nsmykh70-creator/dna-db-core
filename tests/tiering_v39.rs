@@ -9,11 +9,13 @@ use dna_db_core::wal::SyncMode;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
-        "dna_tier39_{}_{}_{}",
+        "dna_tier39_{}_{}_{}_{}",
         tag,
         std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
