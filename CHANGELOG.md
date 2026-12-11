@@ -1,6 +1,34 @@
 # Changelog
 
-## Unreleased (CMS Edition — branch `cms-edition`)
+## v4.3.0 (2026-12) — unified release: CMS Edition + v4.2 core
+
+The `cms-edition` branch and `main` (v4.2.0/v4.2.1) are merged into a single
+line. The engine keeps the module layout of the CMS edition
+(`sql_engine/`, `dna_ql/`, `admin/`, `cms/`) and gains everything v4.2
+brought to `main`:
+
+- full online `ALTER TABLE` (ADD / DROP / RENAME COLUMN / RENAME TO /
+  MODIFY / CHANGE — atomic single-WAL-batch rewrites, v4.2.1 semantics),
+- prepared statements in pgwire (extended protocol Parse/Bind/Describe/
+  Execute, `$n` and `?` placeholders, live pg8000 verification),
+- window functions with explicit ROWS/RANGE frames and aggregates used as
+  window functions (`SUM(x) OVER (...)`, `SUM(SUM(x)) OVER (...)`),
+- `GROUP BY ROLLUP/CUBE/WITH ROLLUP` grouping sets,
+- `WITH RECURSIVE` (delta rounds, dedup on UNION, iteration/row caps),
+- IndexJoin plans (PK/secondary-index probes when cheaper than a hash build),
+- DnaQL v2.2 SQL-parity additions on the CMS DnaQL engine: `|> SKIP`,
+  `|> JOIN ... ON l = r [AND extra]*`, `|> GROUP ... AGG`, computed
+  `EMIT expr AS alias`, DDL passthrough now covering
+  `ALTER CHROMOSOME ... RENAME COLUMN/RENAME TO`,
+- the SQL→DnaQL transpiler covers the same surface (JOIN/GROUP/OFFSET
+  stages, ALTER RENAME passthrough) and keeps honest rejections for
+  genuinely non-translatable constructs,
+- pgwire reports the honest multi-row `INSERT 0 N` command tag.
+
+Both build configurations stay green: `cargo build` (plain, 210+ tests) and
+`cargo build --features cms` (330+ tests).
+
+## CMS Edition track (developed on `cms-edition`, merged as part of v4.3.0)
 
 ### Phase 3 closed: docker image, WP migration guide, Prometheus dashboard — Прогон №13 (2026-11-14)
 
@@ -826,7 +854,83 @@ track.
   idempotency comparison and plugin-DDL-through-gate); main build and its
   189 tests unchanged.
 
-## Unreleased (v4.1)
+## v4.2.1 (2026-11-09) — исправления поверх v4.2
+
+- **Исправлен молчаливый пустой JOIN** при обратном порядке сторон ON —
+  стороны разрешаются по схеме правой таблицы.
+- **Исправлено чтение после мгновенного ADD COLUMN** — NULL вместо
+  «отсутствует».
+- **Исправлен тег multi-row INSERT в pgwire** — `INSERT 0 N` вместо
+  `INSERT 0 1`.
+- **`ALTER TABLE RENAME TO t2`** — переименование таблицы одним батчем
+  (схема + строки + индексные записи: ключи и payload'ы); DnaQL:
+  `ALTER CHROMOSOME t RENAME TO t2`.
+- `scripts/live_pgwire_test.py` — живой pg8000-тест extended protocol (10/10).
+
+## v4.2.0 (2026-11) — ограничения сняты: полный ALTER TABLE, prepared statements, окна с рамками, ROLLUP/CUBE, WITH RECURSIVE, IndexJoin
+
+Цель релиза — устранение документированных «честных ограничений»
+(RELEASE_NOTES_v4.0.0 «Честные ограничения» и SQL_MANUAL §3.5).
+
+- **Полный `ALTER TABLE`** (раньше — только `ADD COLUMN`):
+  - `DROP COLUMN` — один атомарный WAL-батч переписывает схему, все строки
+    (без удалённого поля — колонка не может «воскреснуть») и сметает
+    индексы по колонке; PK-колонка и FK-колонки защищены честными ошибками;
+  - `RENAME COLUMN a TO b` — атомарная перезапись схемы, строк и индексов;
+    PK-переименование поддержано (ключи строк выводятся из значений);
+    FK в других таблицах, ссылающиеся на колонку, обновляются;
+  - `MODIFY COLUMN c T` / `CHANGE COLUMN a b T` — смена типа с конверсией
+    значений: NULL → NULL; →INT: FLOAT округляется (MySQL-семантика,
+    половина от нуля), TEXT парсится; →FLOAT: INT расширяется, TEXT
+    парсится; →TEXT: любой Display-рендер; →DNA: TEXT обязан быть чистой
+    ACGT (то же правило, что у INSERT-литералов); →TIMESTAMP: без изменений.
+    Всё готовится в памяти: один неконвертируемый символ отменяет весь
+    стейтмент до записи (никаких частичных конверсий). Смена типа
+    PK-колонки не поддерживается (ключи строк выводятся из значения PK).
+- **Prepared statements в pgwire** (PostgreSQL wire v3): расширенный
+  протокол `Parse/Bind/Describe/Execute/Close/Flush/Sync` вместо ошибки
+  0A000. Поддержаны именованные и безымянные стейтменты и порталы,
+  плейсхолдеры `$n` и `?` (смешивать нельзя), текстовый формат параметров,
+  NULL через -1, двоичный формат — явная понятная ошибка; после
+  ErrorResponse остальные сообщения батча пропускаются до Sync (спека).
+  Проверено живым клиентом psycopg2 (libpq): параметризованные SELECT и
+  INSERT, новый E2E `scripts/pgwire_extended_e2e.py`. Попутный фикс
+  протокола: CommandComplete теперь NUL-терминированный (требование libpq),
+  INSERT-теги считают строки по `inserted_key`.
+- **Оконные функции v4.2**: агрегаты как оконные функции
+  (`SUM/COUNT/AVG/MIN/MAX OVER (...)`), рамки `ROWS BETWEEN ... AND ...`
+  (полная грамматика: UNBOUNDED/n PRECEDING/FOLLOWING, CURRENT ROW) и
+  `RANGE` для UNBOUNDED/CURRENT ROW границ; стандартные дефолты (вся
+  партиция без ORDER BY; RANGE UNBOUNDED PRECEDING..CURRENT ROW с пирами).
+  Окна вычисляются **после** агрегации (стандартный порядок): работают
+  поверх GROUP BY, ссылки в PARTITION BY/ORDER BY могут быть агрегатами
+  (`RANK() OVER (ORDER BY SUM(total_usd) DESC)`), вложенные агрегаты
+  `SUM(SUM(x)) OVER ()` вычисляются как групповой агрегат (без GROUP BY —
+  честная ошибка, как в PostgreSQL).
+- **Группировка по наборам**: `GROUP BY a, b WITH ROLLUP` (MySQL),
+  `GROUP BY ROLLUP (a, b)` и `GROUP BY CUBE (a, b)` (стандарт) —
+  супер-агрегатные строки с NULL-маркерами, гранд-итог; CUBE ограничен
+  12 колонками (4096 наборов).
+- **`WITH RECURSIVE`**: CTE вида `base UNION [ALL] recursive` вычисляется
+  итеративно (рекурсивная сторона видит только дельту прошлого раунда);
+  `UNION` дедуплицирует строки (циклы в данных завершаются сами),
+  `UNION ALL` — нет; жёсткие лимиты: 10 000 раундов / 1 000 000 строк.
+- **Индексные JOIN-планы**: INNER/LEFT соединения по равенству переключаются
+  на `IndexJoin` (проба индекса или PK на каждую строку внешней стороны),
+  когда правая сторона индексирована и заметно больше левой (эвристика
+  стоимости); RIGHT/FULL остаются на симметричных hash-планах. План всегда
+  виден в `execution_plan` (`IndexJoin(...)` / `HashJoin(...)`).
+- **Побочные улучшения чтения**: `SELECT *` проецирует ровно колонки схемы
+  (устаревшие поля старых payload'ов невидимы), чтение строк фильтруется по
+  живой схеме (read_table_rows / read_row_point), UPDATE физически чистит
+  устаревшие поля при перезаписи строки.
+
+Осталось честно (вне рамок релиза): Raft — одна группа без снапшотов
+(чтения на лидере), S3-клиент без multipart (сегменты ≤ 5 ГБ), `LATERAL`
+и value-offset `RANGE`-рамки, смена типа PK-колонки. См.
+[RELEASE_NOTES_v4.2.0.md](docs/RELEASE_NOTES_v4.2.0.md).
+
+## v4.1.0 (2026-11) — transparent storage & panel ops
 
 - **Transparent storage for SQL operators** — the operator writes plain SQL
   and never has to read A/C/G/T chains:
@@ -881,6 +985,57 @@ track.
   - Tests: `admin::tests::panel_explain_compact_and_disk_size` (real
     HTTP round-trips: ACL 403s for viewers, JOIN rejection, TX transpile,
     `/api/compactions`, `/metrics` compaction gauges).
+
+## Unreleased — DnaQL v2.2 «SQL parity» + SQL engine fixes
+
+**DnaQL v2.2** (`src/dna_ql.rs`, `src/sql_to_dnaql.rs`) closes the last
+dialect gaps: every SQL command now has a native DnaQL spelling and the
+`sql_to_dnaql` transpiler converts SQL → DnaQL without losing semantics.
+
+- New pipeline stages mirroring the SQL engine: `JOIN` / `LEFT` / `RIGHT` /
+  `FULL [OUTER] JOIN` (hash join, `joined_` conflict naming, NULL-extension),
+  `GROUP [BY …] AGG name = COUNT/SUM/AVG/MIN/MAX(col)` (NULL-skipping, Int-sum
+  preservation, HAVING = `WHERE` after `GROUP`), `OFFSET`; computed
+  `EMIT expr AS alias`; `NOT` in `WHERE` expressions (the manual promised it,
+  the parser now delivers).
+- `UNION [ALL]` compound pipelines with a SORT/LIMIT/OFFSET tail applied to
+  the compound result (SQL semantics; column names from the left side,
+  DISTINCT dedup).
+- DDL & introspection: `SHOW CHROMOSOMES` (alias `SHOW TABLES`),
+  `ALTER CHROMOSOME … ADD COLUMN`, `CREATE [UNIQUE] INDEX` / `DROP INDEX`,
+  `EXPLAIN FROM … | FIND …` (plan instead of rows; writes rejected).
+- Row-set statements: top-level / in-TX `UPDATE chr SET … [WHERE …]` and
+  `DELETE FROM chr [WHERE …]` (atomic one-WAL-batch TX, FK CASCADE /
+  honest RESTRICT), and the `?=` insert-if-absent operator — the DnaQL
+  spelling of `INSERT … ON CONFLICT DO NOTHING`.
+- Transpiler now translates the full SQL surface (previously JOIN, GROUP BY,
+  OFFSET, computed projections, UNION, SHOW/ALTER/INDEX/EXPLAIN were
+  rejected); fixed the UPSERT translation bug where the `ON CONFLICT` tail
+  was silently ignored — `DO NOTHING` → `?=`, full non-PK `DO UPDATE SET` →
+  exact `+=` upsert, partial `DO UPDATE SET` → explicit error.
+
+**SQL engine fixes** (`src/sql_engine.rs`):
+- `UNION` renamed right-hand rows positionally over BTreeMap iteration
+  order, drifting values between slots whenever a right row carried a
+  different key set than the first row (e.g. after a partial INSERT);
+  the rename now goes by field name (regression test:
+  `union_rename_is_by_field_name_not_row_order`).
+- `FULL OUTER JOIN` silently overwrote conflicting columns instead of
+  using the `joined_` prefix like INNER/LEFT JOIN, and its unmatched-right
+  branch NULL-padding was dead code — both fixed
+  (`full_join_conflict_columns_use_joined_prefix`).
+- Conformance matrix in `scripts/sql_feature_test.py` updated: DNA-DB is
+  32/32 (the v3.0 gaps are closed); only MySQL's FULL OUTER JOIN remains
+  in `GAPS`.
+
+**Test robustness:** the Raft failover test's convergence window widened
+from 4 s to 10 s (ticker threads can be starved on loaded 2-vCPU runners;
+correctness assertions unchanged).
+
+Verification: `cargo test --release` **230 PASS** (199 lib + 31
+integration, incl. 8 new DnaQL v2.2 feature tests and the SQL↔DnaQL
+parity test); canonical SQL conformance run: **32/32 ok, 0 mismatch,
+0 error**; protocol smoke suite 15/15.
 
 ## v4.0.0-GA (2026-10-31) — Enterprise production release
 

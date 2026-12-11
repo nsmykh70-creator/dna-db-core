@@ -8,6 +8,8 @@ impl SParser {
     /// `WITH name AS (SELECT ...) [, name2 AS (...)] body` (v3.6).
     pub(super) fn parse_cte(&mut self) -> Result<Stmt, String> {
         self.enter()?;
+        // v4.2: `WITH RECURSIVE name AS (base UNION [ALL] recursive) body`.
+        let recursive = self.kw("RECURSIVE");
         let mut ctes = Vec::new();
         loop {
             let name = self.ident()?;
@@ -29,6 +31,7 @@ impl SParser {
         self.leave();
         Ok(Stmt::Cte {
             ctes,
+            recursive,
             body: Box::new(body),
         })
     }
@@ -299,26 +302,63 @@ impl SParser {
         // NOTE: compound-ON conjuncts no longer fold into WHERE — they stay
         // in JoinSpec::on_extra so OUTER joins can hold them during the ON
         // match (see the join loop in the executor).
-        let group_by = if self.kw("GROUP") {
+        let (group_by, grouping) = if self.kw("GROUP") {
             self.expect_kw("BY")?;
-            let mut cols = Vec::new();
-            loop {
-                let mut col = self.ident()?;
-                // qualified reference a.col — the qualifier is stripped.
-                if matches!(self.peek(), STok::Dot) {
-                    self.next();
-                    col = self.ident()?;
+            // v4.2: set-based grouping — `GROUP BY ROLLUP (a, b)` /
+            // `GROUP BY CUBE (a, b)` (standard SQL spellings).
+            let set_head = matches!(
+                self.peek(),
+                STok::Ident(s)
+                    if s.eq_ignore_ascii_case("ROLLUP") || s.eq_ignore_ascii_case("CUBE")
+            );
+            if set_head && matches!(self.peek_at(1), STok::LParen) {
+                let cube =
+                    matches!(self.peek(), STok::Ident(s) if s.eq_ignore_ascii_case("CUBE"));
+                self.next();
+                self.expect(STok::LParen)?;
+                let mut cols = Vec::new();
+                loop {
+                    cols.push(self.ident()?);
+                    if matches!(self.peek(), STok::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
                 }
-                cols.push(col);
-                if matches!(self.peek(), STok::Comma) {
-                    self.next();
+                self.expect(STok::RParen)?;
+                let sets = if cube {
+                    cube_sets(&cols)?
                 } else {
-                    break;
+                    rollup_sets(&cols)
+                };
+                (cols, sets)
+            } else {
+                let mut cols = Vec::new();
+                loop {
+                    let mut col = self.ident()?;
+                    // qualified reference a.col — the qualifier is stripped.
+                    if matches!(self.peek(), STok::Dot) {
+                        self.next();
+                        col = self.ident()?;
+                    }
+                    cols.push(col);
+                    if matches!(self.peek(), STok::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
                 }
+                // v4.2: MySQL spelling `GROUP BY a, b WITH ROLLUP`.
+                let grouping = if self.kw("WITH") {
+                    self.expect_kw("ROLLUP")?;
+                    rollup_sets(&cols)
+                } else {
+                    Vec::new()
+                };
+                (cols, grouping)
             }
-            cols
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let having = if self.kw("HAVING") {
             Some(self.parse_expr()?)
@@ -464,6 +504,7 @@ impl SParser {
             joins,
             where_clause,
             group_by,
+            grouping,
             having,
             order_by,
             limit,
@@ -474,6 +515,7 @@ impl SParser {
         } else {
             Ok(Stmt::Cte {
                 ctes: deriveds,
+                recursive: false,
                 body: Box::new(stmt),
             })
         }
@@ -516,59 +558,103 @@ impl SParser {
                 rendered,
             });
         }
-        // v3.6: window function ROW_NUMBER()/RANK()/DENSE_RANK() OVER (...).
+        // v3.6: window functions `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (...)`;
+        // v4.2 also accepts aggregates as window functions (`SUM(x) OVER
+        // (...)`) — an aggregate call followed by OVER is a window, anything
+        // else stays a plain aggregate (the parser backtracks to try it).
         if let STok::Ident(s) = self.peek().clone() {
-            if matches!(self.peek_at(1), STok::LParen)
-                && WindowFunc::from_name(&s).is_some()
-            {
-                let func = WindowFunc::from_name(&s).unwrap();
-                self.next();
-                self.next(); // (
-                self.expect(STok::RParen)?;
-                self.expect_kw("OVER")?;
-                self.expect(STok::LParen)?;
-                let mut partition = Vec::new();
-                if self.kw("PARTITION") {
-                    self.expect_kw("BY")?;
-                    loop {
-                        partition.push(self.ident()?);
-                        if matches!(self.peek(), STok::Comma) {
-                            self.next();
+            if matches!(self.peek_at(1), STok::LParen) {
+                if WindowFunc::from_name(&s).is_some() {
+                    let func = WindowFunc::from_name(&s).unwrap();
+                    self.next();
+                    self.next(); // (
+                    self.expect(STok::RParen)?;
+                    self.expect_kw("OVER")?;
+                    let (partition, order, frame) = self.parse_over_spec()?;
+                    let alias = self.maybe_as_alias()?;
+                    let canonical = render_window(&func, &partition, &order, frame);
+                    let rendered = alias.unwrap_or_else(|| canonical.clone());
+                    return Ok(SelectItem::Window {
+                        func,
+                        partition,
+                        order,
+                        frame,
+                        canonical,
+                        rendered,
+                    });
+                }
+                if AggFunc::from_name(&s).is_ok() {
+                    let save = self.pos;
+                    let func = AggFunc::from_name(&s).unwrap();
+                    self.next();
+                    self.next(); // (
+                    // A qualified reference (`SUM(m.val)`) or a general
+                    // expression argument (`SUM(CASE WHEN … END)`) is the CMS
+                    // aggregate branch's job — rewind so it parses the full
+                    // grammar; plain columns, `*` and nested aggregates stay
+                    // on the window path.
+                    let mut rewind = false;
+                    let arg = if matches!(self.peek(), STok::Star) {
+                        self.next();
+                        None
+                    } else if matches!(self.peek_at(1), STok::Dot) {
+                        rewind = true;
+                        None
+                    } else {
+                        let first = self.ident()?;
+                        // v4.2: nested aggregate `SUM(SUM(x)) OVER (...)` —
+                        // the inner aggregate names the canonical key that
+                        // the grouped rows carry when windows run over a
+                        // GROUP BY result (standard SQL spelling).
+                        if matches!(self.peek(), STok::LParen) {
+                            if AggFunc::from_name(&first).is_ok() {
+                                self.next(); // (
+                                let inner = if matches!(self.peek(), STok::Star) {
+                                    self.next();
+                                    None
+                                } else {
+                                    Some(self.ident()?)
+                                };
+                                self.expect(STok::RParen)?;
+                                Some(render_agg(&first, inner.as_deref()))
+                            } else {
+                                return Err(format!(
+                                    "SQL: unsupported window argument '{}(...)' (column or aggregate expected)",
+                                    first
+                                ));
+                            }
+                        } else if matches!(self.peek(), STok::RParen) {
+                            Some(first)
                         } else {
-                            break;
+                            // Expression argument (`SUM(price * 2)`) — the
+                            // CMS aggregate branch owns the full grammar.
+                            rewind = true;
+                            None
                         }
+                    };
+                    if rewind {
+                        self.pos = save;
+                    } else {
+                        self.expect(STok::RParen)?;
+                        if self.kw("OVER") {
+                            let (partition, order, frame) = self.parse_over_spec()?;
+                            let wfunc = WindowFunc::Agg { func, arg };
+                            let alias = self.maybe_as_alias()?;
+                            let canonical = render_window(&wfunc, &partition, &order, frame);
+                            let rendered = alias.unwrap_or_else(|| canonical.clone());
+                            return Ok(SelectItem::Window {
+                                func: wfunc,
+                                partition,
+                                order,
+                                frame,
+                                canonical,
+                                rendered,
+                            });
+                        }
+                        // Not a window: rewind and let the aggregate branch parse it.
+                        self.pos = save;
                     }
                 }
-                let mut order = Vec::new();
-                if self.kw("ORDER") {
-                    self.expect_kw("BY")?;
-                    loop {
-                        let col = self.ident()?;
-                        let asc = if self.kw("DESC") {
-                            false
-                        } else {
-                            self.kw("ASC");
-                            true
-                        };
-                        order.push((col, asc));
-                        if matches!(self.peek(), STok::Comma) {
-                            self.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                self.expect(STok::RParen)?;
-                let alias = self.maybe_as_alias()?;
-                let canonical = render_window(&func, &partition, &order);
-                let rendered = alias.unwrap_or_else(|| canonical.clone());
-                return Ok(SelectItem::Window {
-                    func,
-                    partition,
-                    order,
-                    canonical,
-                    rendered,
-                });
             }
         }
         // CMS edition: `EXISTS (SELECT …)` as a projection item — boolean
@@ -734,4 +820,159 @@ impl SParser {
         Ok(None)
     }
 
+}
+
+impl SParser {
+    /// v4.2: the body of an `OVER (...)` clause: PARTITION BY, ORDER BY and
+    /// an optional ROWS/RANGE frame.
+    fn parse_over_spec(
+        &mut self,
+    ) -> Result<(Vec<String>, Vec<(String, bool)>, Option<WindowFrame>), String> {
+        self.expect(STok::LParen)?;
+        let mut partition = Vec::new();
+        if self.kw("PARTITION") {
+            self.expect_kw("BY")?;
+            loop {
+                partition.push(self.parse_window_ref()?);
+                if matches!(self.peek(), STok::Comma) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut order = Vec::new();
+        if self.kw("ORDER") {
+            self.expect_kw("BY")?;
+            loop {
+                let col = self.parse_window_ref()?;
+                let asc = if self.kw("DESC") {
+                    false
+                } else {
+                    self.kw("ASC");
+                    true
+                };
+                order.push((col, asc));
+                if matches!(self.peek(), STok::Comma) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        let frame = if self.kw("ROWS") {
+            Some(self.parse_frame(false)?)
+        } else if self.kw("RANGE") {
+            Some(self.parse_frame(true)?)
+        } else {
+            None
+        };
+        self.expect(STok::RParen)?;
+        Ok((partition, order, frame))
+    }
+
+    /// One reference inside PARTITION BY / ORDER BY of a window: a plain
+    /// column, or an aggregate call rendered canonically — `OVER (ORDER BY
+    /// SUM(amount))` references the aggregate key that the grouped row
+    /// carries when windows run over a GROUP BY result.
+    fn parse_window_ref(&mut self) -> Result<String, String> {
+        let name = self.ident()?;
+        if matches!(self.peek(), STok::LParen) {
+            if AggFunc::from_name(&name).is_ok() {
+                self.next(); // (
+                let arg = if matches!(self.peek(), STok::Star) {
+                    self.next();
+                    None
+                } else {
+                    Some(self.ident()?)
+                };
+                self.expect(STok::RParen)?;
+                return Ok(render_agg(&name, arg.as_deref()));
+            }
+            return Err(format!(
+                "SQL: unsupported OVER reference '{}(...)' (column or aggregate expected)",
+                name
+            ));
+        }
+        Ok(name)
+    }
+
+    /// v4.2: a ROWS/RANGE frame after the unit keyword was consumed.
+    /// `RANGE` accepts only UNBOUNDED PRECEDING / CURRENT ROW /
+    /// UNBOUNDED FOLLOWING bounds (value-offset RANGE frames are a
+    /// documented gap); `ROWS` accepts the full grammar.
+    fn parse_frame(&mut self, is_range: bool) -> Result<WindowFrame, String> {
+        let (start, end) = if self.kw("BETWEEN") {
+            let s = self.parse_frame_bound()?;
+            self.expect_kw("AND")?;
+            let e = self.parse_frame_bound()?;
+            (s, e)
+        } else {
+            // Shorthand `ROWS <bound>` == BETWEEN UNBOUNDED PRECEDING AND <bound>.
+            (FrameBound::UnboundedPreceding, self.parse_frame_bound()?)
+        };
+        if is_range {
+            let ok = matches!(
+                start,
+                FrameBound::UnboundedPreceding | FrameBound::CurrentRow
+            ) && matches!(
+                end,
+                FrameBound::UnboundedFollowing | FrameBound::CurrentRow
+            );
+            if !ok {
+                return Err(
+                    "SQL: RANGE frames support only UNBOUNDED PRECEDING, CURRENT ROW and UNBOUNDED FOLLOWING bounds (use ROWS for value offsets)"
+                        .into(),
+                );
+            }
+        }
+        // Frame sanity: start must not lie after end.
+        let bad = matches!(
+            (start, end),
+            (FrameBound::CurrentRow, FrameBound::Preceding(_))
+                | (FrameBound::Following(_), FrameBound::Preceding(_))
+                | (FrameBound::Following(_), FrameBound::CurrentRow)
+                | (FrameBound::UnboundedFollowing, _)
+        ) || match (start, end) {
+            (FrameBound::Preceding(a), FrameBound::Preceding(b)) => a < b,
+            (FrameBound::Following(a), FrameBound::Following(b)) => a > b,
+            _ => false,
+        };
+        if bad {
+            return Err("SQL: window frame start must not come after its end".into());
+        }
+        Ok(WindowFrame { start, end })
+    }
+
+    /// One frame bound: UNBOUNDED PRECEDING/FOLLOWING, n PRECEDING/FOLLOWING
+    /// (n >= 0) or CURRENT ROW.
+    fn parse_frame_bound(&mut self) -> Result<FrameBound, String> {
+        if self.kw("UNBOUNDED") {
+            if self.kw("PRECEDING") {
+                return Ok(FrameBound::UnboundedPreceding);
+            }
+            if self.kw("FOLLOWING") {
+                return Ok(FrameBound::UnboundedFollowing);
+            }
+            return Err("SQL: expected PRECEDING or FOLLOWING after UNBOUNDED".into());
+        }
+        if self.kw("CURRENT") {
+            self.expect_kw("ROW")?;
+            return Ok(FrameBound::CurrentRow);
+        }
+        if let STok::Int(n) = self.peek().clone() {
+            self.next();
+            if n < 0 {
+                return Err("SQL: frame offset must be non-negative".into());
+            }
+            if self.kw("PRECEDING") {
+                return Ok(FrameBound::Preceding(n));
+            }
+            if self.kw("FOLLOWING") {
+                return Ok(FrameBound::Following(n));
+            }
+            return Err("SQL: expected PRECEDING or FOLLOWING after frame offset".into());
+        }
+        Err("SQL: expected frame bound (UNBOUNDED PRECEDING/FOLLOWING, n PRECEDING/FOLLOWING, CURRENT ROW)".into())
+    }
 }

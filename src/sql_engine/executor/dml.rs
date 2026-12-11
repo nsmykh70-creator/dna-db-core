@@ -599,9 +599,13 @@ impl SqlEngine {
             // Row-key move (pk change) also moves index suffixes: the delta
             // above already computed fresh keys from the new row/pk.
             let _ = (&old_table_key, &new_table_key);
+            // v4.2: physically drop fields of DROP COLUMN-ed columns when a
+            // row is rewritten (metadata-only DDL leaves stale bytes in old
+            // payloads; the next rewrite of each row cleans them up).
             let payload = RowCodec::encode(
                 &new_row
                     .iter()
+                    .filter(|(k, _)| schema.columns.contains_key(k.as_str()))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect::<Vec<_>>(),
             );

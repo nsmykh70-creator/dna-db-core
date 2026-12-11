@@ -2,10 +2,16 @@
 //! Recursive-descent statement parser: `Vec<STok>` → `Stmt`.
 //! Depth-guarded (MAX_PARSE_DEPTH) against hostile nested input.
 
-use super::index_scan::{render_agg_distinct, render_select_sql, render_window, typed_string_literal};
+use super::index_scan::{
+    cube_sets, render_agg, render_agg_distinct, render_select_sql, render_window, rollup_sets,
+    typed_string_literal,
+};
 use super::lexer::STok;
 use super::lexer::stokenize;
-use super::stmt::{AggFunc, JoinSpec, JoinType, OnConflict, SelectItem, Stmt, TxAction, UpsertValue, WindowFunc};
+use super::stmt::{
+    AggFunc, AlterAction, FrameBound, JoinSpec, JoinType, OnConflict, SelectItem, Stmt,
+    TxAction, UpsertValue, WindowFrame, WindowFunc,
+};
 use crate::expr::{ArithOp, CastTy, CmpOp, Expr};
 use crate::relational::{ChromosomeTable, ColumnType, ForeignKeyConstraint, SecondaryIndexMeta, Value};
 
@@ -240,6 +246,28 @@ impl SParser {
                     new_name: Some(new_name),
                     col_type,
                     col_default,
+                });
+            }
+            // v4.2: `RENAME COLUMN a TO b` / `RENAME TO t2` (v4.2.1) — both
+            // rewrite the schema plus every affected row key / index prefix
+            // in ONE atomic WAL batch (see the AlterTable executor arms).
+            if self.kw("RENAME") {
+                if self.kw("COLUMN") {
+                    let old = self.ident()?;
+                    self.expect_kw("TO")?;
+                    let new = self.ident()?;
+                    self.eat_semi();
+                    return Ok(Stmt::AlterTable {
+                        table,
+                        action: AlterAction::RenameColumn { old, new },
+                    });
+                }
+                self.expect_kw("TO")?;
+                let to = self.ident()?;
+                self.eat_semi();
+                return Ok(Stmt::AlterTable {
+                    table,
+                    action: AlterAction::RenameTable { to },
                 });
             }
             self.expect_kw("ADD")?;

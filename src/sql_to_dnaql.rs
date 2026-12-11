@@ -58,6 +58,7 @@ pub(crate) fn transpile(
             joins,
             where_clause,
             group_by,
+            grouping,
             having,
             order_by,
             limit,
@@ -476,6 +477,37 @@ pub(crate) fn transpile(
             }
             Ok(format!("{};", q))
         }
+        // v4.2: `ALTER TABLE t RENAME COLUMN a TO b` / `RENAME TO t2` — the
+        // parser routes RENAME into Stmt::AlterTable (the other actions go to
+        // the top-level CMS forms above). The DnaQL passthrough executes on
+        // the shared SQL engine (v4.2.1 atomic rename semantics).
+        Stmt::AlterTable { table, action } => match action {
+            crate::sql_engine::AlterAction::RenameColumn { old, new } => Ok(format!(
+                "ALTER CHROMOSOME {} RENAME COLUMN {} TO {};",
+                table, old, new
+            )),
+            crate::sql_engine::AlterAction::RenameTable { to } => {
+                Ok(format!("ALTER CHROMOSOME {} RENAME TO {};", table, to))
+            }
+            crate::sql_engine::AlterAction::AddColumn { column, col_type } => Ok(format!(
+                "ALTER CHROMOSOME {} ADD COLUMN {} {};",
+                table,
+                column,
+                type_name(col_type)?
+            )),
+            crate::sql_engine::AlterAction::DropColumn { column } => Ok(format!(
+                "ALTER CHROMOSOME {} DROP COLUMN {};",
+                table, column
+            )),
+            crate::sql_engine::AlterAction::ModifyColumn { column, .. } => Ok(format!(
+                "ALTER CHROMOSOME {} MODIFY COLUMN {};",
+                table, column
+            )),
+            crate::sql_engine::AlterAction::ChangeColumn { old, new, .. } => Ok(format!(
+                "ALTER CHROMOSOME {} CHANGE COLUMN {} {};",
+                table, old, new
+            )),
+        },
         Stmt::Explain(_) => Err(
             "SQL→DnaQL: EXPLAIN is SQL-only — the equivalent DnaQL plan is reported in the \
              execution note of every DnaQL result"

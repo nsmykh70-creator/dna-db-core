@@ -749,6 +749,31 @@ impl Parser {
                 tables: vec![table],
             });
         }
+        // v4.2: RENAME COLUMN old TO new / RENAME TO t2 — passthrough to the
+        // shared SQL engine's atomic rename (v4.2.1 semantics).
+        if self.kw("RENAME") {
+            if self.kw("COLUMN") {
+                let old = self.ident()?;
+                self.expect_kw("TO")?;
+                let new = self.ident()?;
+                if matches!(self.peek(), Tok::Semicolon) {
+                    self.next();
+                }
+                return Ok(DnaQlAst::DdlPassthrough {
+                    sql: format!("ALTER TABLE {} RENAME COLUMN {} TO {};", table, old, new),
+                    tables: vec![table],
+                });
+            }
+            self.expect_kw("TO")?;
+            let to = self.ident()?;
+            if matches!(self.peek(), Tok::Semicolon) {
+                self.next();
+            }
+            return Ok(DnaQlAst::DdlPassthrough {
+                sql: format!("ALTER TABLE {} RENAME TO {};", table, to),
+                tables: vec![table],
+            });
+        }
         self.expect_kw("ADD")?;
         self.kw("COLUMN");
         let column = self.ident()?;

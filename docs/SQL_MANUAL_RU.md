@@ -363,21 +363,43 @@ DROP INDEX idx_orders_total ON chr_orders;
 
 ### 3.5. Ограничения (честно)
 
-- подзапросы материализуются (коррелированных подзапросов нет) — `IN (SELECT …)`;
-- нет `RIGHT JOIN`, `FULL JOIN`, `UNION`, `GROUP BY ROLLUP`;
-- нет `JOIN`-планов на индексах (JOIN — hash-join по FK);
-- нет транзакций в SQL (атомарность — через batch WAL/DnaQL `TX {}`);
-- нет TLS на TCP/HTTP — для удалённого доступа SSH/stunnel/VPN
-  (см. README, раздел «Ограничения»).
+- `LATERAL` и коррелированные производные таблицы в FROM не
+  поддерживаются (скалярные/коррелированные подзапросы, `EXISTS`, CTE
+  и `WITH RECURSIVE` — поддерживаются);
+- value-offset `RANGE`-рамки окон (`RANGE BETWEEN n PRECEDING ...`)
+  не поддерживаются — используйте `ROWS`; `RANGE` принимается для
+  `UNBOUNDED PRECEDING / CURRENT ROW / UNBOUNDED FOLLOWING`;
+- смена типа PK-колонки (`ALTER TABLE ... MODIFY COLUMN <pk>`) не
+  поддерживается — ключи строк выводятся из значения PK (пересоздайте
+  таблицу); DROP/RENAME/MODIFY/CHANGE обычных колонок поддержаны
+  с v4.2, все DML/DDL-ограничения предыдущих версий сняты:
+  `RIGHT/FULL JOIN`, `UNION [ALL]`, SQL-транзакции
+  (`BEGIN/COMMIT/ROLLBACK`) — с v3.6; оконные функции с рамками и
+  поверх GROUP BY, `ROLLUP`/`CUBE`, `WITH RECURSIVE` и IndexJoin-планы —
+  с v4.2.
+
+Дополнения v4.2.1 поверх v4.2:
+
+- условие JOIN теперь допускает любой порядок сторон
+  (`ON right.col = left.col` — валидный SQL); раньше стороны
+  связывались позиционно, и обратный порядок молча давал пустой
+  результат;
+- колонка, добавленная мгновенным `ADD COLUMN`, читается на старых
+  строках как NULL (раньше читалась как «отсутствует»);
+- тег pgwire считает все вставленные строки multi-row INSERT
+  (`INSERT 0 N`, а не `INSERT 0 1`).
+
+Актуальный список честных ограничений платформы — в
+[RELEASE_NOTES_v4.2.0.md](RELEASE_NOTES_v4.2.0.md).
 
 ---
 
 ## Глава 4. Тесты — как воспроизвести
 
 ```bash
-cargo test --release              # 152 теста: 139 lib + 13 integration
-python3 scripts/kill9_test.py     # kill -9: 99 091 записей, 0 потеряно
-python3 scripts/chaos_test.py     # порча 80 секторов -> doctor --fix -> 100%
+cargo test --release              # 230 тестов: 199 lib + 31 integration
+python3 scripts/kill9_test.py     # kill -9: записи не теряются
+python3 scripts/chaos_test.py     # порча секторов -> самовосстановление
 ./target/release/dna-db-core bench # реальные замеры CPU/диска
 ```
 

@@ -398,4 +398,426 @@ fn derived_table_zero_rows_still_reports_columns() {
         .unwrap();
     assert_eq!(r.columns, vec!["id".to_string(), "v".to_string()]);
     assert!(r.rows.is_empty());
+    // ---------------- v4.2: full ALTER TABLE ----------------
+
+    fn get_val(sql: &SqlEngine, q: &str, col: &str) -> Value {
+        let res = sql.execute(q).unwrap();
+        assert_eq!(res.rows.len(), 1, "expected one row for: {}", q);
+        res.rows[0].get(col).cloned().unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn alter_table_drop_column_hides_and_sweeps_index() {
+        let (_e, sql) = setup();
+        sql.execute("INSERT INTO chr_users (user_id = 1, username = 'ada', balance = 10.5)")
+            .unwrap();
+        sql.execute("CREATE INDEX idx_balance ON chr_users (balance)")
+            .unwrap();
+        sql.execute("ALTER TABLE chr_users DROP COLUMN balance")
+            .unwrap();
+        let res = sql.execute("SELECT * FROM chr_users").unwrap();
+        assert!(!res.columns.contains(&"balance".to_string()));
+        // WHERE over a dropped column matches nothing (unknown column reads
+        // NULL and NULL = x is never true — three-valued logic).
+        assert_eq!(
+            sql.execute("SELECT user_id FROM chr_users WHERE balance = 10.5")
+                .map(|r| r.rows.len())
+                .unwrap_or(0),
+            0
+        );
+        // The index over the dropped column was swept: the IndexScan helper
+        // must not find entries (and re-adding the column yields NULLs).
+        sql.execute("ALTER TABLE chr_users ADD COLUMN balance FLOAT")
+            .unwrap();
+        assert_eq!(
+            get_val(&sql, "SELECT balance FROM chr_users WHERE user_id = 1", "balance"),
+            Value::Null
+        );
+        // Stale payload bytes are physically cleaned on the next rewrite.
+        sql.execute("UPDATE chr_users SET balance = 7.25 WHERE user_id = 1")
+            .unwrap();
+        assert_eq!(
+            get_val(&sql, "SELECT balance FROM chr_users WHERE user_id = 1", "balance"),
+            Value::Float(7.25)
+        );
+        // Guards: the PK column and FK-carrier columns are refused.
+        assert!(sql.execute("ALTER TABLE chr_users DROP COLUMN user_id").is_err());
+        assert!(sql.execute("ALTER TABLE chr_orders DROP COLUMN user_id").is_err());
+    }
+
+    #[test]
+    fn alter_table_rename_column_rewrites_rows_and_indexes() {
+        let (_e, sql) = setup();
+        sql.execute("INSERT INTO chr_users (user_id = 1, username = 'ada', balance = 10.5)")
+            .unwrap();
+        sql.execute("INSERT INTO chr_users (user_id = 2, username = 'bob', balance = 20.5)")
+            .unwrap();
+        sql.execute("CREATE INDEX idx_name ON chr_users (username)")
+            .unwrap();
+        sql.execute("ALTER TABLE chr_users RENAME COLUMN username TO login")
+            .unwrap();
+        // Data survived the physical rewrite under the new key.
+        assert_eq!(
+            get_val(&sql, "SELECT login FROM chr_users WHERE user_id = 1", "login"),
+            Value::Text("ada".into())
+        );
+        // The old name is gone from the schema: nothing is projected.
+        let res = sql.execute("SELECT username FROM chr_users").unwrap();
+        assert!(!res.columns.contains(&"username".to_string()));
+        assert!(res.rows.iter().all(|r| !r.contains_key("username")));
+        // The renamed index still serves equality lookups (IndexScan plan).
+        let res = sql
+            .execute("SELECT user_id FROM chr_users WHERE login = 'bob'")
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert!(res.execution_plan.contains("IndexScan"), "plan: {}", res.execution_plan);
+        // Renaming onto an existing column is refused; PK rename is allowed
+        // (row keys are value-derived, so nothing moves).
+        assert!(sql
+            .execute("ALTER TABLE chr_users RENAME COLUMN balance TO login")
+            .is_err());
+        sql.execute("ALTER TABLE chr_users RENAME COLUMN user_id TO uid")
+            .unwrap();
+        assert_eq!(
+            get_val(&sql, "SELECT uid FROM chr_users WHERE login = 'ada'", "uid"),
+            Value::Int(1)
+        );
+    }
+
+    #[test]
+    fn alter_table_modify_column_converts_values() {
+        let (_e, sql) = setup();
+        sql.execute("CREATE TABLE chr_t (id INT, note TEXT, score FLOAT, PRIMARY KEY (id))")
+            .unwrap();
+        sql.execute("INSERT INTO chr_t (id = 1, note = '42', score = 2.5)")
+            .unwrap();
+        sql.execute("INSERT INTO chr_t (id = 2, note = '7', score = 2.4)")
+            .unwrap();
+        // TEXT → INT parses every value; FLOAT → INT rounds half away from
+        // zero (MySQL semantics: 2.5 → 3, 2.4 → 2).
+        sql.execute("ALTER TABLE chr_t MODIFY COLUMN note INT").unwrap();
+        assert_eq!(get_val(&sql, "SELECT note FROM chr_t WHERE id = 1", "note"), Value::Int(42));
+        sql.execute("ALTER TABLE chr_t MODIFY COLUMN score INT").unwrap();
+        assert_eq!(get_val(&sql, "SELECT score FROM chr_t WHERE id = 1", "score"), Value::Int(3));
+        assert_eq!(get_val(&sql, "SELECT score FROM chr_t WHERE id = 2", "score"), Value::Int(2));
+        // INT → TEXT renders; TEXT → DNA validates ACGT.
+        sql.execute("ALTER TABLE chr_t MODIFY COLUMN note TEXT").unwrap();
+        assert_eq!(
+            get_val(&sql, "SELECT note FROM chr_t WHERE id = 1", "note"),
+            Value::Text("42".into())
+        );
+        // Atomicity: one inconvertible value aborts the whole statement and
+        // leaves the data untouched.
+        sql.execute("INSERT INTO chr_t (id = 3, note = 'not-a-number')").unwrap();
+        assert!(sql.execute("ALTER TABLE chr_t MODIFY COLUMN note INT").is_err());
+        assert_eq!(
+            get_val(&sql, "SELECT note FROM chr_t WHERE id = 3", "note"),
+            Value::Text("not-a-number".into())
+        );
+        assert_eq!(
+            get_val(&sql, "SELECT note FROM chr_t WHERE id = 1", "note"),
+            Value::Text("42".into())
+        );
+        // CHANGE = rename + conversion in one pass.
+        sql.execute("ALTER TABLE chr_t CHANGE COLUMN note memo TEXT").unwrap();
+        assert_eq!(
+            get_val(&sql, "SELECT memo FROM chr_t WHERE id = 3", "memo"),
+            Value::Text("not-a-number".into())
+        );
+        // PK type change is refused.
+        assert!(sql.execute("ALTER TABLE chr_t MODIFY COLUMN id TEXT").is_err());
+    }
+
+    // ---------------- v4.2: aggregate windows + frames ----------------
+
+    #[test]
+    fn window_aggregates_frames_and_running_totals() {
+        let (_e, sql) = setup();
+        sql.execute("INSERT INTO chr_users (user_id = 1, username = 'a', balance = 10.0)")
+            .unwrap();
+        sql.execute("INSERT INTO chr_users (user_id = 2, username = 'b', balance = 20.0)")
+            .unwrap();
+        sql.execute("INSERT INTO chr_users (user_id = 3, username = 'c', balance = 30.0)")
+            .unwrap();
+        // Default frame with ORDER BY = RANGE UNBOUNDED PRECEDING..CURRENT
+        // ROW: running total.
+        let res = sql
+            .execute(
+                "SELECT user_id, SUM(balance) OVER (ORDER BY user_id) AS run \
+                 FROM chr_users ORDER BY user_id ASC",
+            )
+            .unwrap();
+        let run: Vec<Value> = res
+            .rows
+            .iter()
+            .map(|r| r.get("run").cloned().unwrap())
+            .collect();
+        assert_eq!(run, vec![Value::Float(10.0), Value::Float(30.0), Value::Float(60.0)]);
+        // Whole-partition frame (no ORDER BY): grand total on every row.
+        let res = sql
+            .execute(
+                "SELECT user_id, SUM(balance) OVER () AS total, \
+                 COUNT(*) OVER () AS n FROM chr_users WHERE user_id <= 2 ORDER BY user_id ASC",
+            )
+            .unwrap();
+        assert_eq!(res.rows[0].get("total"), Some(&Value::Float(30.0)));
+        assert_eq!(res.rows[1].get("n"), Some(&Value::Int(2)));
+        // Explicit ROWS frame: moving sum of the previous and current row.
+        let res = sql
+            .execute(
+                "SELECT user_id, \
+                 SUM(balance) OVER (ORDER BY user_id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS mv \
+                 FROM chr_users ORDER BY user_id ASC",
+            )
+            .unwrap();
+        let mv: Vec<Value> = res
+            .rows
+            .iter()
+            .map(|r| r.get("mv").cloned().unwrap())
+            .collect();
+        assert_eq!(mv, vec![Value::Float(10.0), Value::Float(30.0), Value::Float(50.0)]);
+        // ROWS 1 FOLLOWING .. UNBOUNDED FOLLOWING skips the current row.
+        let res = sql
+            .execute(
+                "SELECT user_id, \
+                 SUM(balance) OVER (ORDER BY user_id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS tail \
+                 FROM chr_users ORDER BY user_id ASC",
+            )
+            .unwrap();
+        let tail: Vec<Value> = res
+            .rows
+            .iter()
+            .map(|r| r.get("tail").cloned().unwrap())
+            .collect();
+        assert_eq!(tail, vec![Value::Float(50.0), Value::Float(30.0), Value::Null]);
+        // MIN/MAX/AVG windows and ranking functions still work together.
+        let res = sql
+            .execute(
+                "SELECT MIN(balance) OVER (ORDER BY user_id) AS mn, \
+                 ROW_NUMBER() OVER (ORDER BY balance DESC) AS rk \
+                 FROM chr_users WHERE user_id <= 2 ORDER BY user_id ASC",
+            )
+            .unwrap();
+        assert_eq!(res.rows[0].get("mn"), Some(&Value::Float(10.0)));
+        assert_eq!(res.rows[1].get("rk"), Some(&Value::Int(1)));
+        // RANGE beyond the supported bounds is an honest error.
+        assert!(sql
+            .execute("SELECT SUM(balance) OVER (ORDER BY user_id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM chr_users")
+            .is_err());
+    }
+
+    #[test]
+    fn window_functions_over_group_by_result() {
+        let (_e, sql) = setup();
+        for uid in 1..=3 {
+            sql.execute(&format!(
+                "INSERT INTO chr_users (user_id = {}, username = 'u{}', balance = 1.0)",
+                uid, uid
+            ))
+            .unwrap();
+        }
+        for (oid, uid, total) in [(10, 1, 50.0), (11, 1, 70.0), (12, 2, 200.0), (13, 3, 999.0)] {
+            sql.execute(&format!(
+                "INSERT INTO chr_orders (order_id = {}, user_id = {}, total_usd = {:.1}, status = 'paid')",
+                oid, uid, total
+            ))
+            .unwrap();
+        }
+        // Windows run AFTER aggregation: partition/order may reference group
+        // columns and aggregate keys; aggregate arguments use the nested
+        // spelling (SUM(SUM(x))) to name the grouped aggregate.
+        let res = sql
+            .execute(
+                "SELECT user_id, SUM(total_usd) AS total, \
+                 RANK() OVER (ORDER BY SUM(total_usd) DESC) AS rk \
+                 FROM chr_orders GROUP BY user_id ORDER BY user_id ASC",
+            )
+            .unwrap();
+        assert_eq!(res.rows.len(), 3);
+        assert_eq!(res.rows[0].get("user_id"), Some(&Value::Int(1)));
+        assert_eq!(res.rows[0].get("rk"), Some(&Value::Int(3)));
+        assert_eq!(res.rows[2].get("user_id"), Some(&Value::Int(3)));
+        assert_eq!(res.rows[2].get("rk"), Some(&Value::Int(1)));
+        // Grand total over the grouped rows: SUM(SUM(total_usd)) OVER ()
+        // = 50+70+200+999 = 1319 on every group row.
+        let res = sql
+            .execute(
+                "SELECT user_id, SUM(SUM(total_usd)) OVER () AS grand \
+                 FROM chr_orders GROUP BY user_id ORDER BY user_id ASC",
+            )
+            .unwrap();
+        assert_eq!(res.rows[0].get("grand"), Some(&Value::Float(1319.0)));
+        assert_eq!(res.rows[2].get("grand"), Some(&Value::Float(1319.0)));
+    }
+
+    // ---------------- v4.2: ROLLUP / CUBE ----------------
+
+    #[test]
+    fn group_by_with_rollup_and_cube() {
+        let (_e, sql) = setup();
+        for uid in 1..=2 {
+            sql.execute(&format!(
+                "INSERT INTO chr_users (user_id = {}, username = 'u{}', balance = 1.0)",
+                uid, uid
+            ))
+            .unwrap();
+        }
+        for (oid, uid, total, st) in [
+            (10, 1, 50.0, "paid"),
+            (11, 1, 70.0, "open"),
+            (12, 2, 200.0, "paid"),
+        ] {
+            sql.execute(&format!(
+                "INSERT INTO chr_orders (order_id = {}, user_id = {}, total_usd = {:.1}, status = '{}')",
+                oid, uid, total, st
+            ))
+            .unwrap();
+        }
+        // MySQL spelling: GROUP BY a, b WITH ROLLUP — per-user subtotal plus
+        // the grand total, rolled-up columns carry NULL.
+        let res = sql
+            .execute(
+                "SELECT user_id, status, SUM(total_usd) AS s \
+                 FROM chr_orders GROUP BY user_id, status WITH ROLLUP",
+            )
+            .unwrap();
+        assert_eq!(res.rows.len(), 3 + 2 + 1); // 3 (u,s) + 2 (u,NULL) + 1 grand
+        let grand = res
+            .rows
+            .iter()
+            .find(|r| r.get("user_id") == Some(&Value::Null) && r.get("status") == Some(&Value::Null))
+            .expect("grand total row");
+        assert_eq!(grand.get("s"), Some(&Value::Float(320.0)));
+        // Standard spelling GROUP BY ROLLUP(a, b) is the same sets.
+        let res2 = sql
+            .execute(
+                "SELECT user_id, status, SUM(total_usd) AS s \
+                 FROM chr_orders GROUP BY ROLLUP (user_id, status)",
+            )
+            .unwrap();
+        assert_eq!(res2.rows.len(), res.rows.len());
+        // CUBE(user_id, status) = 4 sets: (u,s), (u), (s), ().
+        let res = sql
+            .execute(
+                "SELECT user_id, status, COUNT(*) AS c \
+                 FROM chr_orders GROUP BY CUBE (user_id, status)",
+            )
+            .unwrap();
+        // distinct (u,s) = 3, distinct users = 2, distinct statuses = 2,
+        // grand total = 1.
+        assert_eq!(res.rows.len(), 3 + 2 + 2 + 1);
+    }
+
+    // ---------------- v4.2: WITH RECURSIVE ----------------
+
+    #[test]
+    fn with_recursive_walks_hierarchy_and_dedupes_cycles() {
+        let (_e, sql) = setup();
+        sql.execute("CREATE TABLE chr_org (id INT, manager_id INT, PRIMARY KEY (id))")
+            .unwrap();
+        for (id, mgr) in [(1, 0), (2, 1), (3, 2), (4, 2), (5, 3)] {
+            sql.execute(&format!(
+                "INSERT INTO chr_org (id = {}, manager_id = {})",
+                id, mgr
+            ))
+            .unwrap();
+        }
+        // Walk from 5 up to the root: 5 → 3 → 2 → 1.
+        let res = sql
+            .execute(
+                "WITH RECURSIVE chain AS ( \
+                     SELECT id, manager_id FROM chr_org WHERE id = 5 \
+                     UNION ALL \
+                     SELECT c.id, c.manager_id FROM chr_org c \
+                       INNER JOIN chain ch ON c.id = ch.manager_id \
+                 ) SELECT id FROM chain ORDER BY id ASC",
+            )
+            .unwrap();
+        let ids: Vec<Value> = res.rows.iter().map(|r| r.get("id").cloned().unwrap()).collect();
+        assert_eq!(ids, vec![Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(5)]);
+        // Cyclic data + UNION dedupe terminates naturally.
+        sql.execute("CREATE TABLE chr_cyc (id INT, nxt INT, PRIMARY KEY (id))")
+            .unwrap();
+        for (id, nxt) in [(1, 2), (2, 3), (3, 1)] {
+            sql.execute(&format!("INSERT INTO chr_cyc (id = {}, nxt = {})", id, nxt))
+                .unwrap();
+        }
+        let res = sql
+            .execute(
+                "WITH RECURSIVE walk AS ( \
+                     SELECT id, nxt FROM chr_cyc WHERE id = 1 \
+                     UNION \
+                     SELECT c.id, c.nxt FROM chr_cyc c INNER JOIN walk w ON c.id = w.nxt \
+                 ) SELECT COUNT(*) AS n FROM walk",
+            )
+            .unwrap();
+        assert_eq!(res.rows[0].get("n"), Some(&Value::Int(3)));
+        // UNION ALL over a cycle hits the iteration cap with a clear error
+        // (not a hang, not unbounded memory).
+        let err = sql
+            .execute(
+                "WITH RECURSIVE spin AS ( \
+                     SELECT id, nxt FROM chr_cyc WHERE id = 1 \
+                     UNION ALL \
+                     SELECT c.id, c.nxt FROM chr_cyc c INNER JOIN spin s ON c.id = s.nxt \
+                 ) SELECT COUNT(*) FROM spin",
+            )
+            .unwrap_err();
+        assert!(err.contains("iterations"), "err: {}", err);
+        // Non-UNION recursive bodies are rejected up front.
+        assert!(sql
+            .execute(
+                "WITH RECURSIVE bad AS (SELECT id FROM chr_org WHERE id = 1) SELECT * FROM bad"
+            )
+            .is_err());
+    }
+
+    // ---------------- v4.2: IndexJoin plans ----------------
+
+    #[test]
+    fn index_join_plan_for_small_left_side() {
+        let (_e, sql) = setup();
+        sql.execute("INSERT INTO chr_users (user_id = 1, username = 'ada', balance = 1.0)")
+            .unwrap();
+        sql.execute("INSERT INTO chr_users (user_id = 2, username = 'nobody', balance = 2.0)")
+            .unwrap();
+        // 200 indexed orders, all belonging to user 1.
+        for i in 10..210 {
+            sql.execute(&format!(
+                "INSERT INTO chr_orders (order_id = {}, user_id = 1, total_usd = 5.0, status = 'paid')",
+                i
+            ))
+            .unwrap();
+        }
+        sql.execute("CREATE INDEX idx_orders_user ON chr_orders (user_id)")
+            .unwrap();
+        // Left side = 2 users, right side = 200 indexed orders → IndexJoin.
+        let res = sql
+            .execute(
+                "SELECT username, order_id FROM chr_users \
+                 INNER JOIN chr_orders ON user_id = user_id",
+            )
+            .unwrap();
+        assert!(res.execution_plan.contains("IndexJoin"), "plan: {}", res.execution_plan);
+        assert_eq!(res.rows.len(), 200);
+        // LEFT join keeps the orderless user with NULL right columns.
+        let res = sql
+            .execute(
+                "SELECT username, order_id FROM chr_users \
+                 LEFT JOIN chr_orders ON user_id = user_id WHERE username = 'nobody'",
+            )
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].get("order_id"), Some(&Value::Null));
+        // RIGHT / FULL stay on hash plans.
+        let res = sql
+            .execute(
+                "SELECT username FROM chr_users \
+                 RIGHT JOIN chr_orders ON user_id = user_id WHERE order_id = 10",
+            )
+            .unwrap();
+        assert!(res.execution_plan.contains("HashJoin"), "plan: {}", res.execution_plan);
+        assert_eq!(res.rows.len(), 1);
+    }
+
 }

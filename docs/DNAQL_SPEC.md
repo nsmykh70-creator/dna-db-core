@@ -13,16 +13,14 @@ DnaQL — предметно-ориентированный язык повер�
 1. **Zero-Impedance Bio-Relational Model:** таблицы = *Chromosomes*, строки = *Loci*, FK = комплементарные *Base-Pairing* указатели.
 2. **Dual Syntax:** Standard DnaQL (формальный) и Quick DnaQL (`?`, `~N`, `->`, `|>`, `=>`).
 3. **Register-Level Alignment:** bit-parallel Myers/Wu-Manber на 64-битных словах (см. §4.1).
+4. **Полная парность с SQL (v2.2):** каждая SQL-команда движка имеет нативную DnaQL-форму
+   (JOIN, GROUP BY + агрегаты, OFFSET, вычисляемые проекции, UNION, SHOW / ALTER / INDEX DDL,
+   UPDATE/DELETE по предикату), и `sql_to_dnaql` транслирует SQL ↔ DnaQL без потери семантики.
 
-**Отличие от v2.0-спеки:** в этом документе описано только то, что реально
-реализовано и покрыто тестами. Заявления v2.0 про AVX-512, «256 bp/cycle» и
-распределённый 2PC удалены как неподтверждённые (см. ROADMAP).
-
-**v2.2 (2026-11): SQL-конформность пайплайна.** Добавлены стадии `SKIP`,
-`[LEFT] JOIN`, `GROUP` (агрегаты + HAVING), выражения в `EMIT` и `SORT`,
-`NOT`/`LIKE`/`CAST` в выражениях, `SHOW CHROMOSOMES` и DDL-passthrough
-(`CREATE/DROP INDEX`, `ALTER CHROMOSOME`) — трансляция SQL→DnaQL покрывает
-весь SQL-словарь движка, кроме явно перечисленных исключений (§2.1).
+**Отличие от v2.1-спеки:** добавлены конвейерные стадии `JOIN` / `GROUP` / `OFFSET`,
+вычисляемый `EMIT … AS`, компаунд `UNION [ALL]`, `EXPLAIN`, DDL поверх хромосом
+(`ALTER CHROMOSOME`, `CREATE/DROP INDEX`, `SHOW CHROMOSOMES`) и оператор `?=`; в
+выражения `WHERE` добавлен префиксный `NOT` (раньше заявлялся, но не разбирался).
 
 ---
 
@@ -30,7 +28,8 @@ DnaQL — предметно-ориентированный язык повер�
 
 ```ebnf
 Query           ::= QuickSearch | StandardSearch | PipelineQuery | TxBlock | BioAnalysis
-                  | ShowChromosomes | DdlPassthrough ;
+                  | HealthCheck | ChromosomeDDL | IndexDDL | ShowChromosomes | Explain
+                  | RowSetStmt ;
 
 QuickSearch     ::= Identifier "?" StringLiteral
                     [("~" | "*") IntegerLiteral]
@@ -44,37 +43,60 @@ StandardSearch  ::= "FIND" ["PATTERN"] StringLiteral
                     ["EMIT" ProjectionList] [";"] ;
 
 PipelineQuery   ::= "FROM" Identifier ( "|>" PipelineStage )* [";"] ;
+
 PipelineStage   ::= "LINK" Identifier [ "VIA" "COMPLEMENT" "(" Identifier ")" ]
                   | "WHERE" Expr
                   | "EMIT" EmitList
-                  | "SORT" ( Identifier | Expr ) ["ASC" | "DESC"]
+                  | "SORT" Identifier ["ASC" | "DESC"]
                   | "LIMIT" IntegerLiteral
-                  | "SKIP" IntegerLiteral
-                  | "JOIN" Identifier "ON" Operand "=" Operand ( "AND" Expr )*
-                  | "LEFT" ["OUTER"] "JOIN" Identifier "ON" Operand "=" Operand ( "AND" Expr )*
-                  | "GROUP" ["BY"] GroupItem ( "," GroupItem )* ["HAVING" Expr] ;
+                  | "OFFSET" IntegerLiteral                        (* v2.2 *)
+                  | "GROUP" ["BY" IdentifierList] "AGG" AggItem ("," AggItem)*   (* v2.2 *)
+                  | JoinStage ;                                    (* v2.2 *)
 
-GroupItem       ::= Identifier | AggCall [ "AS" Identifier ] ;
-AggCall         ::= ("COUNT" "(" [ "*" | Expr ] ")" ) | ("SUM"|"AVG"|"MIN"|"MAX" "(" Expr ")") ;
+JoinStage       ::= ["INNER"] "JOIN" Identifier "ON" JoinCol "=" JoinCol
+                  | ( "LEFT" | "RIGHT" | "FULL" ) ["OUTER"] "JOIN" Identifier
+                    "ON" JoinCol "=" JoinCol ;
+JoinCol         ::= Identifier [ "." Identifier ] ;   (* квалификатор срезается *)
 
-EmitList        ::= "*" | EmitItem ( "," EmitItem )* ;
-EmitItem        ::= Identifier [ "AS" Identifier ] | Expr [ "AS" Identifier ] ;
+EmitItem        ::= "*" | Identifier | Expr "AS" Identifier ;      (* v2.2 *)
+AggItem         ::= Identifier "=" ("COUNT" "(" [ "*" ] ")"
+                  | "SUM" "(" Identifier ")" | "AVG" "(" Identifier ")"
+                  | "MIN" "(" Identifier ")" | "MAX" "(" Identifier ")") ;
 
-ShowChromosomes ::= "SHOW" "CHROMOSOMES" [ "LIKE" StringLiteral ] [";"] ;
-DdlPassthrough  ::= "CREATE" ["UNIQUE"] "INDEX" ["IF" "NOT" "EXISTS"] Identifier
-                    "ON" Identifier "(" Identifier ")" [";"]
-                  | "DROP" "INDEX" ["IF" "EXISTS"] Identifier [ "ON" Identifier ] [";"]
-                  | "ALTER" ("CHROMOSOME"|"TABLE") Identifier "ADD" ["COLUMN"] Identifier
-                    RawTypeFlagsTail [";"]
-                  | "ALTER" ("CHROMOSOME"|"TABLE") Identifier "DROP" ["COLUMN"] Identifier [";"] ;
+Union           ::= PipelineQuery "UNION" ["ALL" | "DISTINCT"] PipelineQuery
+                    ( "|>" TailStage )* ;                          (* v2.2 *)
+TailStage       ::= "SORT" Identifier ["ASC"|"DESC"] | "LIMIT" IntegerLiteral
+                  | "OFFSET" IntegerLiteral ;   (* хвост применяется ко всему объединению *)
 
 TxBlock         ::= "TX" "{" TxStmt ( ";" TxStmt )* "}"
                   | "SYNTHESIZE" "INTO" IdentifierList "BEGIN" TxStmtList ("LIGATE" | "HYDROLYZE") ;
 
 TxStmt          ::= Identifier ":" IntegerLiteral "." Identifier ("=" | "+=" | "-=") Literal
-                  | Identifier ":" IntegerLiteral "+=" "{" KVList "}"
-                  | Identifier "+=" "{" KVList "}"          (* авто-locus из *_id поля *)
+                  | Identifier ":" IntegerLiteral ("+=" | "?=") "{" KVList "}"
+                  | Identifier ("+=" | "?=") "{" KVList "}"     (* авто-locus из *_id поля *)
+                  | "UPDATE" Identifier "SET" Identifier "=" Literal ("," ...)* ["WHERE" Expr]
+                  | "DELETE" "FROM" Identifier ["WHERE" Expr]
                   | "DROP" "LOCUS" Identifier ":" IntegerLiteral ["CASCADE"] ;
+
+RowSetStmt      ::= "UPDATE" Identifier "SET" Identifier "=" Literal ("," ...)* ["WHERE" Expr] ";"
+                  | "DELETE" "FROM" Identifier ["WHERE" Expr] ";" ;   (* авто-обёртка в TX *)
+
+ChromosomeDDL   ::= "CREATE" "CHROMOSOME" Identifier ["IF NOT EXISTS"] "(" DefList ")" ";"
+                  | "DROP" "CHROMOSOME" Identifier ["IF EXISTS"] ";"
+                  | "ALTER" "CHROMOSOME" Identifier AlterAction ";" ;
+AlterAction     ::= "ADD" "COLUMN" Identifier Type
+                  | "DROP" "COLUMN" Identifier                    (* v4.2 *)
+                  | "RENAME" "COLUMN" Identifier "TO" Identifier  (* v4.2 *)
+                  | "MODIFY" "COLUMN" Identifier Type             (* v4.2 *)
+                  | "CHANGE" "COLUMN" Identifier Identifier Type ;(* v4.2 *)
+
+IndexDDL        ::= "CREATE" ["UNIQUE"] "INDEX" ["IF NOT EXISTS"] Identifier
+                    "ON" Identifier "(" Identifier ")" ";"
+                  | "DROP" "INDEX" ["IF EXISTS"] Identifier ["ON" Identifier] ";" ;
+
+ShowChromosomes ::= "SHOW" ("CHROMOSOMES" | "TABLES") ";" ;
+
+Explain         ::= "EXPLAIN" ( PipelineQuery | StandardSearch ) ";" ;   (* read-only *)
 
 BioAnalysis     ::= "ANALYZE" ("SEQUENCE" StringLiteral | "LOCUS" Identifier ":" IntegerLiteral)
                     ( "|>" BioFunction )* ;
@@ -82,43 +104,22 @@ BioFunction     ::= "GC_CONTENT()" | "MELTING_TEMP()" | "REV_COMP()"
                   | "TRANSCRIBE()" | "TRANSLATE()" ;
 
 Expr            ::= OrExpr ; OrExpr ::= AndExpr ("OR" AndExpr)* ;
-AndExpr         ::= CmpExpr ("AND" CmpExpr)* ;
-CmpExpr         ::= ["NOT"] CmpExpr
-                  | Operand [("=" | "!=" | "<>" | "<" | "<=" | ">" | ">=") Operand]
-                  | Operand ["NOT"] "LIKE" StringLiteral
-                  | Operand ["NOT"] "IN" "(" ValueList ")"
-                  | Operand "IS" ["NOT"] "NULL" ;
-Operand         ::= Literal | Identifier | AggRef | CastCall | "(" OrExpr ")" ;
-AggRef          ::= ("COUNT" "(" "*" ")" ) | ("SUM"|"AVG"|"MIN"|"MAX" "(" Expr ")") ;
-CastCall        ::= "CAST" "(" Expr "AS" ("SIGNED"|"UNSIGNED"|"CHAR") ")" ;
-Operand         ::= Operand (("+"|"-"|"*"|"/") Operand)* ;   (* приоритет как в SQL *)
+AndExpr         ::= NotExpr ("AND" NotExpr)* ;
+NotExpr         ::= "NOT" NotExpr | CmpExpr ;                     (* NOT — v2.2 *)
+CmpExpr         ::= Operand [("=" | "!=" | "<>" | "<" | "<=" | ">" | ">=") Operand]
+                  | Operand "IS" ["NOT"] "NULL"
+                  | Identifier "IN" "(" LiteralList ")" ;
+Operand         ::= Literal | Identifier | Operand ("+" | "-" | "*" | "/") Operand
+                  | "(" OrExpr ")" ;
 Literal         ::= IntegerLiteral | FloatLiteral | StringLiteral | "NULL" ;
+ProjectionList  ::= "*" | Identifier ("," Identifier)* ;
 ```
 
 Лексер: строки `'...'` или `"..."`; числа int/float; идентификаторы `[A-Za-z_][A-Za-z0-9_]*`;
-операторы `? ~ -> |> => += -= = != <> < <= > >= : ; , . ( ) { } *`.
+операторы `? ?= ~ -> |> => += -= = != <> < <= > >= : ; , . ( ) { } * + - /`.
 Строка, состоящая только из A/C/G/T (в любом регистре), типизируется как `Value::Dna`.
-Квалифицированная ссылка `chr.field` (после JOIN/LINK) — `Identifier "." Identifier`.
-
-### 2.1. SQL-conformance exceptions (полный список)
-
-Заявления SQL, не выражаемые в DnaQL v2.2 (транслятор SQL→DnaQL отвечает
-явной ошибкой с подсказкой, а не молчаливым упрощением):
-
-| SQL-конструкция | Причина / обход |
-|---|---|
-| подзапросы (`IN (SELECT …)`, scalar, `EXISTS`) | материализовать внутренний SELECT отдельно |
-| оконные функции (`OVER …`) | только SQL |
-| `RIGHT`/`FULL` JOIN | переписать как `LEFT JOIN` со сменой сторон (SQL-движок исполняет их именно так) |
-| `DISTINCT`-агрегаты | только SQL |
-| UPSERT-хвосты (`ON CONFLICT`, `ON DUPLICATE KEY UPDATE`, `INSERT IGNORE`) | только SQL (TX-грамматика не имеет upsert) |
-| `WITH` (CTE), `UNION` | материализовать каждый SELECT отдельно |
-| `EXPLAIN`, `SHOW STORAGE`, `BEGIN/COMMIT/ROLLBACK` | SQL-only; план DnaQL отдаётся в execution note каждого результата |
-
-Всё остальное — проекции (включая вычислимые и алиасы), WHERE/NOT/LIKE/IN,
-INNER/LEFT JOIN, GROUP BY + агрегаты + HAVING, ORDER BY (в т.ч. по
-выражению), OFFSET/LIMIT, DDL (таблицы, индексы, колонки) и SHOW —
-транслируется 1:1 и проверяется семантическим parity-тестом.
+После запроса допускается только `;`/EOF — лишние токены дают ошибку разбора
+(«unexpected trailing tokens»), тишина невозможна.
 
 ---
 
@@ -166,35 +167,71 @@ FROM chr_a |> LINK chr_b VIA COMPLEMENT(b_id) |> EMIT *;
 skiplist в memtable). Hash join не строится. Коллизии имён полей:
 сначала голое имя, затем `chr_b.<поле>`, затем `link_<поле>`.
 
-### 4.2.1. Стадия JOIN (v2.2)
-`FROM a |> [LEFT] JOIN b ON l = r [AND extra]*` — вложенный цикл с одним
-сканом правой хромосомы; пара `l`/`r` вычисляется по левому/правому ряду
-соответственно, NULL-значения не совпадают (SQL-семантика). Поля правой
-стороны попадают в ряд по правилу имён §4.2: сначала голое имя, затем
-`b.<поле>` (при коллизии), затем `link_<поле>`. Конъюнкты `AND extra`
-вычисляются по слитому ряду ВО ВРЕМЯ сопоставления — при LEFT JOIN
-отфильтрованные пары не «воскресают» как NULL-ряды. Не нашедшие пары ряды:
-INNER — отбрасываются, LEFT — сохраняются без полей правой стороны
-(квалифицированные ссылки читаются как NULL).
+### 4.3. SQL-парные конвейерные стадии (v2.2)
 
-### 4.2.2. Стадия GROUP (v2.2)
-`|> GROUP [BY] col, …, AGG(expr) [AS alias], … [HAVING cond]` — один ряд на
-группу; групповые колонки сохраняют значение, агрегаты вычисляются с
-пропуском NULL (SQL-семантика) и кладутся под каноническое имя
-(`COUNT(*)`, `SUM(balance + 1)`) И под алиас — HAVING/ORDER BY резолвят
-любую из форм, как это делает SQL-исполнитель. SUM/AVG приводят числовые
-строки (MySQL-правило), MIN/MAX работают на любом сравнимом типе, пустая
-группа агрегата — NULL. `|> SKIP n` пропускает первые n рядов (SQL OFFSET).
+**JOIN.** `|> [INNER|LEFT|RIGHT|FULL [OUTER]] JOIN chr ON l = r` — hash
+equi-join с семантикой, побайтно повторяющей SQL-движок:
+* строки — единое пространство имён; конфликтующие поля правой стороны
+  получают префикс `joined_` (например `joined_user_id`);
+* NULL-ключи не совпадают никогда (трёхзначная логика);
+* LEFT продлевает непарные левые строки NULL-полями правых колонок;
+  RIGHT — то же со сменой сторон; FULL добавляет непарные правые строки,
+  продлённые NULL-полями левых колонок.
 
-### 4.3. Транзакции (`TX { ... }` / `SYNTHESIZE ... LIGATE`)
+**GROUP.** `|> GROUP [BY cols] AGG name = FN(col), ...` — агрегация,
+зеркалящая SQL: `COUNT(*)` считает все строки группы, `COUNT(col)`/`SUM`/`AVG`/
+`MIN`/`MAX` пропускают NULL; `SUM` по целым остаётся `Int`, при наличии Float
+даёт `Float`; `AVG` всегда `Float`; `SUM` по группе из одних NULL = NULL;
+агрегация без GROUP BY по пустому входу даёт одну строку (COUNT = 0).
+Группа без AGG проецирует только ключи группировки (семантика DISTINCT).
+`HAVING` записывается обычным `|> WHERE` **после** стадии GROUP — агрегаты
+после группировки являются обычными полями.
+
+**OFFSET / LIMIT.** Применяются в порядке стадий; SQL-порядок `OFFSET → LIMIT`
+даёт `|> OFFSET n |> LIMIT m`.
+
+**EMIT.** `|> EMIT * | col | expr AS alias` — вычисляемые проекции
+(`balance * 2 AS double`) и алиасы, как в SQL `SELECT expr AS name`.
+
+**UNION.** `FROM a |> … UNION [ALL] FROM b |> … |> SORT/LIMIT/OFFSET` —
+имена колонок берутся от левой стороны, `DISTINCT` (по умолчанию) дедуплицирует
+полные строки, хвостовые SORT/LIMIT/OFFSET применяются к объединению
+(та же семантика, что у SQL `UNION … ORDER BY … LIMIT`).
+
+### 4.4. Транзакции (`TX { ... }` / `SYNTHESIZE ... LIGATE`)
 Все инструкции буферизуются в write-set сессии и коммитятся **одной**
 batch-записью WAL: один CRC, один fsync, один атомарный интервал
 durability. Крэш между инструкциями оставляет лог без недоконченной
-транзакции. Изоляция: Read Committed (MVCC — ROADMAP).
+транзакции. Изоляция: Serializable-валидация первых касаний.
 
-### 4.4. Био-функции (реальные вычисления)
+Внутри блока и на верхнем уровне доступны строчные операции (v2.2):
+* `UPDATE chr SET f = v, ... [WHERE expr]` — обновление по предикату
+  (без WHERE — все строки), литеральные присваивания; верхнеуровневая форма
+  авто-оборачивается в атомарный `TX`;
+* `DELETE FROM chr [WHERE expr]` — удаление по предикату с внешними ключами:
+  `ON DELETE CASCADE` удаляет ссылающиеся дочерние строки (один уровень, как в SQL),
+  `RESTRICT` даёт честную ошибку при наличии ссылающихся строк;
+* `chr:locus ?= { k: v, ... }` — вставка **только если** locus отсутствует
+  (DnaQL-форма SQL `INSERT ... ON CONFLICT DO NOTHING`); существующая строка
+  не трогается, отчёт помечает результат полем `inserted`.
+
+### 4.5. Био-функции (реальные вычисления)
 - `GC_CONTENT()` — доля G+C, формат `44.44%`.
 - `MELTING_TEMP()` — Wallace rule (<14 bp) или GC-формула.
 - `REV_COMP()` — побитовый reverse complement (без ASCII round-trip).
 - `TRANSCRIBE()` — T→U.
 - `TRANSLATE()` — стандартная кодонная таблица до первого стоп-кодона.
+
+### 4.6. DDL и интроспекция (v2.2)
+- `CREATE CHROMOSOME` / `DROP CHROMOSOME` — как в v2.1, через реестр схем SQL-движка.
+- `ALTER CHROMOSOME t ADD COLUMN c TYPE` — мгновенная metadata-only DDL (v3.9).
+- `ALTER CHROMOSOME t DROP|RENAME|MODIFY|CHANGE COLUMN ...` (v4.2) —
+  полный цикл колонки: DROP перезаписывает строки одним атомарным батчем
+  (колонка не «воскресает»), RENAME/MODIFY/CHANGE конвертируют значения
+  и перестраивают индексы; рендерятся через SQL-движок, семантика
+  идентична `ALTER TABLE` (см. SQL_MANUAL_RU §2.3/§3.5).
+- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON chr (col)` /
+  `DROP INDEX [IF EXISTS] name [ON chr]` — реестр индексов общий с SQL.
+- `SHOW CHROMOSOMES` (алиас `SHOW TABLES`) — строки вида `chromosome`.
+- `EXPLAIN FROM … | FIND …` — выполняет read-only запрос и возвращает план
+  (поле `engine_note`), строки отбрасываются; `EXPLAIN` записи — ошибка без исполнения.

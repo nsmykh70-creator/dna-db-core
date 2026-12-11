@@ -18,7 +18,10 @@ mod tests;
 pub use stmt::Stmt;
 pub(crate) use index_scan::render_stmt_sql;
 pub(crate) use refs::referenced_tables;
-pub(crate) use stmt::{AggFunc, JoinSpec, JoinType, OnConflict, SelectItem, TxAction, UpsertValue, WindowFunc};
+pub(crate) use stmt::{
+    AggFunc, AlterAction, FrameBound, JoinSpec, JoinType, OnConflict, SelectItem, TxAction,
+    UpsertValue, WindowFrame, WindowFunc,
+};
 
 use crate::complement_index::ComplementIndex;
 use crate::engine::Engine;

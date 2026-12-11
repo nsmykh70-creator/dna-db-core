@@ -1,6 +1,10 @@
 [package]
 name = "dna-db-core"
-version = "4.0.3"
+# v4.3.0 — unified release: v4.2.x core (full ALTER TABLE, prepared
+# statements in pgwire, window frames, ROLLUP/CUBE, WITH RECURSIVE,
+# IndexJoin) merged with the CMS Edition track (MySQL wire, dual spirals,
+# web panel, Docker, Prometheus).
+version = "4.3.0"
 edition = "2021"
 authors = ["DNA-DB Engineering Team"]
 description = "High-performance LSM storage engine with 2-bit DNA packing, dual-strand hot-swap, DnaQL/SQL, TLS, Argon2id auth and encryption at rest"

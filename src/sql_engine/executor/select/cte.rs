@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! CTE and UNION execution plus the live-CTE registry probe.
+//! v4.2: `WITH RECURSIVE` — iterative materialisation with delta rounds.
 
 use super::*;
 
@@ -7,6 +8,7 @@ impl SqlEngine {
     pub(crate) fn exec_cte(
         &self,
         ctes: Vec<(String, Stmt)>,
+        recursive: bool,
         body: Stmt,
         tx: &mut Option<SqlTxBuffer>,
     ) -> Result<
@@ -36,7 +38,15 @@ impl SqlEngine {
                     name
                 ));
             }
-            let (cols, rows, _cplan, _) = self.exec_stmt(def.clone(), &mut None)?;
+            // v4.2: `WITH RECURSIVE name AS (base UNION [ALL] recursive)` —
+            // iterative materialisation per recursive CTE; the recursive
+            // side sees only the previous round's rows (delta semantics).
+            let (cols, rows) = if recursive {
+                self.exec_recursive_cte(name, def, &mut plan)?
+            } else {
+                let (cols, rows, _cplan, _) = self.exec_stmt(def.clone(), &mut None)?;
+                (cols, rows)
+            };
             let mut store = self.cte_store.lock().unwrap();
             if store.contains_key(name) {
                 return Err(format!("SQL: duplicate CTE name '{}'", name));
@@ -53,10 +63,92 @@ impl SqlEngine {
         Ok((columns, rows, plan, message))
     }
 
-    /// v3.6 UNION / UNION ALL executor. Both sides must be SELECT-shaped
-    /// statements with the same number of output columns. `UNION` dedups
-    /// full rows, `UNION ALL` keeps everything. Top-level ORDER BY / LIMIT /
-    /// OFFSET apply to the compound result.
+    fn exec_recursive_cte(
+        &self,
+        name: &str,
+        def: &Stmt,
+        plan: &mut String,
+    ) -> Result<(Vec<String>, Vec<BTreeMap<String, Value>>), String> {
+        const MAX_RECURSIVE_ITERATIONS: usize = 10_000;
+        const MAX_RECURSIVE_ROWS: usize = 1_000_000;
+        let Stmt::Union {
+            left,
+            right,
+            all,
+            ..
+        } = def
+        else {
+            return Err(format!(
+                "SQL: recursive CTE '{}' must be `WITH RECURSIVE name AS (base UNION [ALL] recursive)`",
+                name
+            ));
+        };
+        let fingerprint = |row: &BTreeMap<String, Value>| -> Vec<u8> {
+            crate::relational::RowCodec::encode(
+                &row.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>(),
+            )
+        };
+        // Base term: evaluated once, must not reference the CTE itself (the
+        // store is empty at this point, so a self-reference is a clean
+        // "relation does not exist" error from the engine).
+        let (base_cols, base_rows, _, _) = self.exec_stmt((**left).clone(), &mut None)?;
+        let mut acc: Vec<BTreeMap<String, Value>> = Vec::with_capacity(base_rows.len());
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        for row in base_rows {
+            if !*all {
+                let fp = fingerprint(&row);
+                if !seen.insert(fp) {
+                    continue;
+                }
+            }
+            acc.push(row);
+        }
+        let mut delta = acc.clone();
+        let mut iterations = 0usize;
+        loop {
+            iterations += 1;
+            if iterations > MAX_RECURSIVE_ITERATIONS {
+                self.cte_store.lock().unwrap().remove(name);
+                return Err(format!(
+                    "SQL: recursive CTE '{}' exceeded {} iterations (cyclic recursion?)",
+                    name, MAX_RECURSIVE_ITERATIONS
+                ));
+            }
+            // Publish ONLY the previous round's rows for this round.
+            {
+                let mut store = self.cte_store.lock().unwrap();
+                store.insert(name.to_string(), (Vec::new(), std::mem::take(&mut delta)));
+            }
+            let (_, new_rows, _, _) = self.exec_stmt((**right).clone(), &mut None)?;
+            delta = Vec::new();
+            for row in new_rows {
+                if !*all {
+                    let fp = fingerprint(&row);
+                    if !seen.contains(&fp) {
+                        seen.insert(fp);
+                        delta.push(row);
+                    }
+                } else {
+                    delta.push(row);
+                }
+            }
+            if delta.is_empty() {
+                break;
+            }
+            if acc.len() + delta.len() > MAX_RECURSIVE_ROWS {
+                self.cte_store.lock().unwrap().remove(name);
+                return Err(format!(
+                    "SQL: recursive CTE '{}' produced more than {} rows",
+                    name, MAX_RECURSIVE_ROWS
+                ));
+            }
+            acc.extend(delta.iter().cloned());
+        }
+        // Leave the store clean: the caller publishes the full result set.
+        self.cte_store.lock().unwrap().remove(name);
+        Ok((base_cols, acc))
+    }
+
     pub(crate) fn exec_union(
         &self,
         left: Stmt,
@@ -86,15 +178,23 @@ impl SqlEngine {
         // Standard SQL: output column names come from the FIRST select.
         // Right rows carry their own names — rename positionally so the
         // combined result set is homogeneous (UNION of `SELECT username`
-        // and `SELECT status` must not produce mixed column keys).
+        // and `SELECT status` must not produce mixed column keys). The
+        // mapping goes by NAME (field name -> its projection position ->
+        // left name), not by iteration order: BTreeMap rows iterate in
+        // alphabetical key order, which does not necessarily match the
+        // projection order of either side.
+        let rename: std::collections::HashMap<&str, &String> = rcols
+            .iter()
+            .zip(lcols.iter())
+            .map(|(r, l)| (r.as_str(), l))
+            .collect();
         let renamed = rrows
             .into_iter()
             .map(|row| {
                 let mut out = std::collections::BTreeMap::new();
-                for (i, v) in row.into_values().enumerate() {
-                    if let Some(name) = lcols.get(i) {
-                        out.insert(name.clone(), v);
-                    }
+                for (k, v) in row {
+                    let name = rename.get(k.as_str()).cloned().unwrap_or(&k);
+                    out.insert(name.clone(), v);
                 }
                 out
             })
@@ -166,7 +266,6 @@ impl SqlEngine {
         ))
     }
 
-    /// v3.6: is `name` a live CTE of the statement currently running?
     pub(crate) fn cte_contains(&self, name: &str) -> bool {
         self.cte_store.lock().unwrap().contains_key(name)
     }

@@ -324,6 +324,72 @@ pub(super) fn mk_row(fields: &[(&str, Value)]) -> BTreeMap<String, Value> {
         .collect()
 }
 
+/// v4.2: value conversion for `ALTER TABLE ... MODIFY/CHANGE COLUMN`.
+/// Rules (documented in SQL_MANUAL §2.3):
+///   * NULL converts to NULL under every target type;
+///   * →INT: FLOAT rounds half away from zero (MySQL semantics), TEXT must
+///     parse as i64 (otherwise the whole statement aborts), DNA never;
+///   * →FLOAT: INT widens, TEXT must parse as f64, DNA never;
+///   * →TEXT: every value renders through its Display form (DNA keeps the
+///     nucleotide chain);
+///   * →DNA: TEXT must be non-empty pure ACGT (same rule as INSERT
+///     literals, `typed_string_literal`), DNA passes through;
+///   * →TIMESTAMP: values pass through unchanged (the engine never
+///     re-renders timestamps).
+fn convert_value(v: &Value, to: &ColumnType) -> Result<Value, String> {
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    match to {
+        ColumnType::Int64 => match v {
+            Value::Int(i) => Ok(Value::Int(*i)),
+            Value::Float(f) => Ok(Value::Int(f.round() as i64)),
+            Value::Text(s) => s.trim().parse::<i64>().map(Value::Int).map_err(|_| {
+                format!(
+                    "cannot convert '{}' to INT: not an integer",
+                    s
+                )
+            }),
+            Value::Dna(s) => Err(format!("cannot convert DNA '{}' to INT", s)),
+            Value::Null => unreachable!("handled above"),
+        },
+        ColumnType::Float64 => match v {
+            Value::Int(i) => Ok(Value::Float(*i as f64)),
+            Value::Float(f) => Ok(Value::Float(*f)),
+            Value::Text(s) => s.trim().parse::<f64>().map(Value::Float).map_err(|_| {
+                format!("cannot convert '{}' to FLOAT: not a number", s)
+            }),
+            Value::Dna(s) => Err(format!("cannot convert DNA '{}' to FLOAT", s)),
+            Value::Null => unreachable!("handled above"),
+        },
+        ColumnType::Text => Ok(Value::Text(match v {
+            Value::Int(i) => i.to_string(),
+            Value::Float(f) => f.to_string(),
+            Value::Text(s) => s.clone(),
+            Value::Dna(s) => s.clone(),
+            Value::Null => unreachable!("handled above"),
+        })),
+        ColumnType::Dna2Bit => match v {
+            Value::Dna(s) => Ok(Value::Dna(s.clone())),
+            Value::Text(s) => match typed_string_literal(s) {
+                Value::Dna(d) => Ok(Value::Dna(d)),
+                _ => Err(format!(
+                    "cannot convert '{}' to DNA: expected non-empty ACGT sequence",
+                    s
+                )),
+            },
+            other => Err(format!(
+                "cannot convert '{}' to DNA: expected non-empty ACGT sequence",
+                other
+            )),
+        },
+        ColumnType::Timestamp => Ok(v.clone()),
+        ColumnType::ForeignLink { .. } => {
+            Err("cannot ALTER a column into a foreign-key type".into())
+        }
+    }
+}
+
 /// Literal typing rule shared by INSERT values and WHERE operands:
 /// non-empty pure-ACGT strings become `Value::Dna` (uppercased), everything
 /// else stays `Value::Text`.
@@ -474,6 +540,7 @@ pub(super) fn render_select_sql(stmt: &Stmt) -> String {
         joins,
         where_clause,
         group_by,
+        grouping,
         having,
         order_by,
         limit,
@@ -532,7 +599,25 @@ pub(super) fn render_select_sql(stmt: &Stmt) -> String {
         out.push_str(&format!(" WHERE {}", expr_to_sql(w)));
     }
     if !group_by.is_empty() {
-        out.push_str(&format!(" GROUP BY {}", group_by.join(", ")));
+        // v4.2: re-render the grouping-set form faithfully (rollup chain →
+        // WITH ROLLUP; full power set → CUBE; otherwise the ROLLUP spelling).
+        if grouping.len() > 1 {
+            let is_rollup = grouping.len() == group_by.len() + 1
+                && grouping
+                    .iter()
+                    .enumerate()
+                    .all(|(k, set)| *set == group_by[..group_by.len() - k]);
+            let is_cube = grouping.len() == 1usize << group_by.len();
+            if is_cube {
+                out.push_str(&format!(" GROUP BY CUBE ({})", group_by.join(", ")));
+            } else if is_rollup {
+                out.push_str(&format!(" GROUP BY {} WITH ROLLUP", group_by.join(", ")));
+            } else {
+                out.push_str(&format!(" GROUP BY ROLLUP ({})", group_by.join(", ")));
+            }
+        } else {
+            out.push_str(&format!(" GROUP BY {}", group_by.join(", ")));
+        }
     }
     if let Some(h) = having {
         out.push_str(&format!(" HAVING {}", expr_to_sql(h)));
@@ -872,23 +957,35 @@ pub(super) fn hash_join_full(
             let r = &right_rows[ri];
             let mut row = l.clone();
             for (k, v) in r.iter() {
-                row.insert(k.clone(), v.clone());
+                // Same conflict naming as hash_join/hash_join_left: the
+                // right side's conflicting columns surface as `joined_<col>`
+                // (previously FULL silently overwrote the left values,
+                // diverging from the other join kinds).
+                let name = if row.contains_key(k) {
+                    format!("joined_{}", k)
+                } else {
+                    k.clone()
+                };
+                row.insert(name, v.clone());
             }
             out.push(row);
         }
     }
     // Right rows that never matched: keep the right columns, NULL-pad the
-    // left side (any column the right row does not carry becomes NULL —
-    // the single-namespace model unifies both sides).
+    // left side (the single-namespace model unifies both sides — the pad
+    // columns come from the LEFT side's column set, mirroring how the left
+    // join NULL-pads unmatched left rows from the right column set).
+    let left_cols: Vec<String> = left_rows
+        .first()
+        .map(|r| r.keys().cloned().collect())
+        .unwrap_or_default();
     for (i, r) in right_rows.iter().enumerate() {
         if matched_right.contains(&i) {
             continue;
         }
         let mut row = r.clone();
-        for (k, v) in row.iter_mut() {
-            if !r.contains_key(k) {
-                *v = Value::Null;
-            }
+        for c in &left_cols {
+            row.entry(c.clone()).or_insert(Value::Null);
         }
         out.push(row);
     }
@@ -916,8 +1013,13 @@ pub(super) fn expr_has_subquery(e: &Expr) -> bool {
 }
 
 /// Canonical rendering of a window function expression.
-pub(super) fn render_window(func: &WindowFunc, partition: &[String], order: &[(String, bool)]) -> String {
-    let mut s = format!("{}() OVER (", func.name());
+pub(super) fn render_window(
+    func: &WindowFunc,
+    partition: &[String],
+    order: &[(String, bool)],
+    frame: Option<WindowFrame>,
+) -> String {
+    let mut s = format!("{} OVER (", func.render_name());
     if !partition.is_empty() {
         s.push_str(&format!("PARTITION BY {} ", partition.join(", ")));
     }
@@ -931,8 +1033,58 @@ pub(super) fn render_window(func: &WindowFunc, partition: &[String], order: &[(S
                 .join(", ")
         ));
     }
+    if let Some(f) = frame {
+        if !s.ends_with('(') {
+            s.push(' ');
+        }
+        s.push_str(&render_frame(f));
+    }
     s.push(')');
     s
+}
+
+/// Canonical rendering of a frame (`ROWS BETWEEN 1 PRECEDING AND CURRENT ROW`).
+fn render_frame(f: WindowFrame) -> String {
+    let bound = |b: FrameBound| match b {
+        FrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".to_string(),
+        FrameBound::Preceding(n) => format!("{} PRECEDING", n),
+        FrameBound::CurrentRow => "CURRENT ROW".to_string(),
+        FrameBound::Following(n) => format!("{} FOLLOWING", n),
+        FrameBound::UnboundedFollowing => "UNBOUNDED FOLLOWING".to_string(),
+    };
+    format!("ROWS BETWEEN {} AND {}", bound(f.start), bound(f.end))
+}
+
+/// v4.2: grouping sets of `ROLLUP (a, b, c)` — full list, then every
+/// prefix, ending with the grand-total (empty) set.
+pub(super) fn rollup_sets(cols: &[String]) -> Vec<Vec<String>> {
+    (0..=cols.len())
+        .rev()
+        .map(|k| cols[..k].to_vec())
+        .collect()
+}
+
+/// v4.2: grouping sets of `CUBE (a, b, ...)` — every subset of the column
+/// list (2^n sets), from the full set down to the grand-total. Capped at
+/// 12 columns (4096 sets) to keep the explosion honest.
+pub(super) fn cube_sets(cols: &[String]) -> Result<Vec<Vec<String>>, String> {
+    if cols.len() > 12 {
+        return Err(format!(
+            "SQL: CUBE over {} columns is not supported (limit 12)",
+            cols.len()
+        ));
+    }
+    let n = cols.len();
+    let mut sets = Vec::with_capacity(1 << n);
+    for mask in (0u32..(1 << n) as u32).rev() {
+        sets.push(
+            (0..n)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| cols[i].clone())
+                .collect(),
+        );
+    }
+    Ok(sets)
 }
 
 /// Render any SELECT-shaped statement back to SQL text (subquery execution).
@@ -940,16 +1092,22 @@ pub(crate) fn render_stmt_sql(stmt: &Stmt) -> String {
     render_select_sql(stmt)
 }
 
-/// Compute a ranking window function over `rows` in place, inserting the
-/// result under `canonical`. Rows are grouped by the partition key (encoded
+/// Compute a window function over `rows` in place, inserting the result
+/// under `canonical`. Rows are grouped by the partition key (encoded
 /// values), sorted by the window ORDER BY inside each partition, then
-/// numbered: ROW_NUMBER = position, RANK = position of first peer,
-/// DENSE_RANK = consecutive peer groups.
+/// evaluated: ROW_NUMBER = position, RANK = position of first peer,
+/// DENSE_RANK = consecutive peer groups. v4.2 adds aggregate window
+/// functions: the value of `SUM/COUNT/AVG/MIN/MAX OVER (...)` is the
+/// aggregate over the frame of the current row — explicit ROWS/RANGE
+/// bounds when given, otherwise the standard default (whole partition
+/// without ORDER BY; RANGE UNBOUNDED PRECEDING..CURRENT ROW with peers
+/// included when ORDER BY is present).
 pub(super) fn compute_window(
     rows: &mut [BTreeMap<String, Value>],
-    func: WindowFunc,
+    func: &WindowFunc,
     partition: &[String],
     order: &[(String, bool)],
+    frame: Option<WindowFrame>,
     canonical: &str,
 ) {
     // Index rows by partition key.
@@ -978,31 +1136,216 @@ pub(super) fn compute_window(
                 std::cmp::Ordering::Equal
             });
         }
-        let mut rank = 1usize;
-        let mut dense = 1usize;
-        for (pos, &i) in idxs.iter().enumerate() {
-            let value = match func {
-                WindowFunc::RowNumber => (pos + 1) as i64,
-                WindowFunc::Rank => rank as i64,
-                WindowFunc::DenseRank => dense as i64,
-            };
-            rows[i].insert(canonical.to_string(), Value::Int(value));
-            let is_last = pos + 1 == idxs.len();
-            if !is_last {
-                // Peers share the same ORDER BY values; a new peer group
-                // advances RANK to the current position and DENSE_RANK by 1.
-                let a = &rows[i];
-                let b = &rows[idxs[pos + 1]];
-                let peer = order.iter().all(|(col, _)| {
-                    let va = a.get(col).cloned().unwrap_or(Value::Null);
-                    let vb = b.get(col).cloned().unwrap_or(Value::Null);
-                    va.compare(&vb) == std::cmp::Ordering::Equal
-                });
-                if !peer {
-                    rank = pos + 2;
-                    dense += 1;
+        if func.is_ranking() {
+            let mut rank = 1usize;
+            let mut dense = 1usize;
+            for (pos, &i) in idxs.iter().enumerate() {
+                let value = match func {
+                    WindowFunc::RowNumber => (pos + 1) as i64,
+                    WindowFunc::Rank => rank as i64,
+                    WindowFunc::DenseRank => dense as i64,
+                    WindowFunc::Agg { .. } => unreachable!("guarded by is_ranking"),
+                };
+                rows[i].insert(canonical.to_string(), Value::Int(value));
+                let is_last = pos + 1 == idxs.len();
+                if !is_last {
+                    // Peers share the same ORDER BY values; a new peer group
+                    // advances RANK to the current position and DENSE_RANK by 1.
+                    let a = &rows[i];
+                    let b = &rows[idxs[pos + 1]];
+                    let peer = order.iter().all(|(col, _)| {
+                        let va = a.get(col).cloned().unwrap_or(Value::Null);
+                        let vb = b.get(col).cloned().unwrap_or(Value::Null);
+                        va.compare(&vb) == std::cmp::Ordering::Equal
+                    });
+                    if !peer {
+                        rank = pos + 2;
+                        dense += 1;
+                    }
                 }
             }
+            continue;
+        }
+        // v4.2: aggregate window function — evaluate the frame per row.
+        let WindowFunc::Agg { func: agg, arg } = func else {
+            unreachable!("guarded by is_ranking");
+        };
+        let n = idxs.len();
+        // Last peer of every position (RANGE frames include all peers).
+        let last_peer: Vec<usize> = {
+            let mut out = Vec::with_capacity(n);
+            let mut start = 0usize;
+            while start < n {
+                let mut end = start;
+                while end + 1 < n {
+                    let a = &rows[idxs[start]];
+                    let b = &rows[idxs[end + 1]];
+                    let peer = order.iter().all(|(col, _)| {
+                        let va = a.get(col).cloned().unwrap_or(Value::Null);
+                        let vb = b.get(col).cloned().unwrap_or(Value::Null);
+                        va.compare(&vb) == std::cmp::Ordering::Equal
+                    });
+                    if peer {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                for _ in start..=end {
+                    out.push(end);
+                }
+                start = end + 1;
+            }
+            out
+        };
+        for (pos, &i) in idxs.iter().enumerate() {
+            // Frame range [start..=end] in partition order.
+            let (start, end) = match frame {
+                None => {
+                    if order.is_empty() {
+                        (0usize, n - 1)
+                    } else {
+                        // Default frame: RANGE UNBOUNDED PRECEDING..CURRENT ROW.
+                        (0usize, last_peer[pos])
+                    }
+                }
+                Some(f) => {
+                    let end = match f.end {
+                        FrameBound::UnboundedFollowing => n - 1,
+                        FrameBound::CurrentRow => {
+                            if f.start == FrameBound::CurrentRow {
+                                // RANGE CURRENT ROW includes peers; ROWS
+                                // CURRENT ROW is exactly this row.
+                                last_peer[pos]
+                            } else {
+                                pos
+                            }
+                        }
+                        FrameBound::Preceding(k) => pos.saturating_sub(k as usize),
+                        FrameBound::Following(k) => (pos + k as usize).min(n - 1),
+                        FrameBound::UnboundedPreceding => 0,
+                    };
+                    let start = match f.start {
+                        FrameBound::UnboundedPreceding => 0usize,
+                        FrameBound::Preceding(k) => pos.saturating_sub(k as usize),
+                        FrameBound::CurrentRow => pos,
+                        FrameBound::Following(k) => (pos + k as usize).min(n),
+                        FrameBound::UnboundedFollowing => n,
+                    };
+                    (start, end)
+                }
+            };
+            let value = if end < start {
+                // Empty frame: aggregates over nothing are NULL (standard).
+                Value::Null
+            } else {
+                let slice: Vec<&BTreeMap<String, Value>> =
+                    idxs[start..=end].iter().map(|&j| &rows[j]).collect();
+                eval_window_agg(agg, arg.as_deref(), &slice)
+            };
+            rows[i].insert(canonical.to_string(), value);
+        }
+    }
+}
+
+/// Evaluate one aggregate (COUNT/SUM/AVG/MIN/MAX) over a frame slice.
+/// NULL values are skipped (COUNT(*) counts every row); SUM/COUNT of pure
+/// integers stays Int, any Float involvement widens to Float, mirroring
+/// the GROUP BY aggregate semantics.
+fn eval_window_agg(
+    agg: &AggFunc,
+    arg: Option<&str>,
+    slice: &[&BTreeMap<String, Value>],
+) -> Value {
+    match agg {
+        AggFunc::Count => {
+            let c = match arg {
+                None => slice.len() as i64,
+                Some(col) => slice
+                    .iter()
+                    .filter(|r| r.get(col).map(|v| !v.is_null()).unwrap_or(false))
+                    .count() as i64,
+            };
+            Value::Int(c)
+        }
+        AggFunc::Sum => {
+            let mut sum = 0.0f64;
+            let mut saw_float = false;
+            let mut saw_any = false;
+            for r in slice {
+                if let Some(v) = arg.and_then(|col| r.get(col)) {
+                    match v {
+                        Value::Int(i) => {
+                            sum += *i as f64;
+                            saw_any = true;
+                        }
+                        Value::Float(f) => {
+                            sum += *f;
+                            saw_float = true;
+                            saw_any = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !saw_any {
+                Value::Null
+            } else if saw_float {
+                Value::Float(sum)
+            } else {
+                Value::Int(sum as i64)
+            }
+        }
+        AggFunc::Avg => {
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            for r in slice {
+                if let Some(v) = arg.and_then(|col| r.get(col)) {
+                    match v {
+                        Value::Int(i) => {
+                            sum += *i as f64;
+                            cnt += 1;
+                        }
+                        Value::Float(f) => {
+                            sum += *f;
+                            cnt += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if cnt == 0 {
+                Value::Null
+            } else {
+                Value::Float(sum / cnt as f64)
+            }
+        }
+        AggFunc::Min | AggFunc::Max => {
+            let mut best: Option<Value> = None;
+            for r in slice {
+                if let Some(v) = arg.and_then(|col| r.get(col)) {
+                    if v.is_null() {
+                        continue;
+                    }
+                    best = Some(match best {
+                        None => v.clone(),
+                        Some(b) => {
+                            let ord = v.compare(&b);
+                            let take = if matches!(agg, AggFunc::Min) {
+                                ord == std::cmp::Ordering::Less
+                            } else {
+                                ord == std::cmp::Ordering::Greater
+                            };
+                            if take {
+                                v.clone()
+                            } else {
+                                b
+                            }
+                        }
+                    });
+                }
+            }
+            best.unwrap_or(Value::Null)
         }
     }
 }

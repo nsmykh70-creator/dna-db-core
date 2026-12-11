@@ -26,6 +26,97 @@ use super::*;
         assert!(res.execution_plan.contains("Project"));
     }
 
+    /// Regression: UNION renamed right rows positionally over BTreeMap
+    /// iteration order (alphabetical), which drifted values between slots
+    /// whenever a right row carried a different key set than the first row
+    /// (e.g. after a partial INSERT). The rename now goes by field name.
+    #[test]
+    fn union_rename_is_by_field_name_not_row_order() {
+        let (_e, sql) = setup();
+        sql.execute("INSERT INTO chr_users (user_id = 1, username = 'ada', balance = 100.0)")
+            .unwrap();
+        sql.execute(
+            "INSERT INTO chr_orders (order_id = 10, user_id = 1, total_usd = 5.0, status = 'open')",
+        )
+        .unwrap();
+        // Partial row: no total_usd → the right side's rows are heterogeneous.
+        sql.execute("INSERT INTO chr_orders (order_id = 11, user_id = 1, status = 'paid')")
+            .unwrap();
+
+        let res = sql
+            .execute(
+                "SELECT username, balance, user_id FROM chr_users \
+                 UNION SELECT status, total_usd, order_id FROM chr_orders",
+            )
+            .unwrap();
+        // Standard SQL positional semantics: username↔status (0),
+        // balance↔total_usd (1), user_id↔order_id (2). The regression this
+        // test guards: the rename goes by FIELD NAME through the projection
+        // positions, so a heterogeneous row (no total_usd — the partial
+        // INSERT) must land its values in the SAME slots as the full rows
+        // instead of drifting with the BTreeMap iteration order of the row
+        // keys (the pre-fix behaviour).
+        let partial = res
+            .rows
+            .iter()
+            .find(|r| r.get("user_id") == Some(&Value::Int(11)))
+            .expect("partial row must appear with order_id mapped to user_id");
+        assert_eq!(
+            partial.get("username"),
+            Some(&Value::Text("paid".into())),
+            "status must map to username consistently: {:?}",
+            partial
+        );
+        assert_eq!(
+            partial.get("balance"),
+            Some(&Value::Null),
+            "missing total_usd must read as NULL, not fabricate a value: {:?}",
+            partial
+        );
+        // Full rows keep the same mapping.
+        let full = res
+            .rows
+            .iter()
+            .find(|r| r.get("user_id") == Some(&Value::Int(10)))
+            .expect("full row must appear with order_id mapped to user_id");
+        assert_eq!(full.get("username"), Some(&Value::Text("open".into())));
+    }
+
+    /// Regression: FULL OUTER JOIN previously overwrote conflicting columns
+    /// (no `joined_` prefix), diverging from INNER/LEFT JOIN naming.
+    #[test]
+    fn full_join_conflict_columns_use_joined_prefix() {
+        let (_e, sql) = setup();
+        sql.execute("INSERT INTO chr_users (user_id = 12, username = 'a', balance = 1.0)")
+            .unwrap();
+        sql.execute("INSERT INTO chr_users (user_id = 99, username = 'lonely', balance = 0.0)")
+            .unwrap();
+        sql.execute(
+            "INSERT INTO chr_orders (order_id = 1, user_id = 12, total_usd = 9.0, status = 'X')",
+        )
+        .unwrap();
+
+        let res = sql
+            .execute("SELECT * FROM chr_users FULL OUTER JOIN chr_orders ON user_id = user_id")
+            .unwrap();
+        assert_eq!(res.rows.len(), 2, "rows: {:?}", res.rows);
+        for row in &res.rows {
+            // Matched rows carry the right side's user_id as joined_user_id;
+            // the left user_id stays untouched.
+            if row.get("username") == Some(&Value::Text("a".into())) {
+                assert_eq!(
+                    row.get("joined_user_id"),
+                    Some(&Value::Int(12)),
+                    "matched row must expose the right side's key as joined_user_id: {:?}",
+                    row
+                );
+            }
+        }
+        // The unmatched left row (user 99) is NULL-extended from the right
+        // column set; the unmatched-right branch is unreachable here because
+        // FKs forbid orphan orders — the DnaQL parity test covers it.
+    }
+
     #[test]
     fn fk_violation_rejected() {
         let (_e, sql) = setup();
@@ -490,4 +581,94 @@ use super::*;
             .unwrap();
         assert_eq!(res.rows.len(), 1); // falls back to SeqScan, same results
         assert!(res.execution_plan.contains("SeqScan"));
+    }
+
+    // ---------------- v4.2.1 fixes (ported from main) ----------------
+
+    #[test]
+    fn join_on_accepts_either_side_ordering() {
+        let (_e, sql) = setup();
+        sql.execute("CREATE TABLE chr_b (bid INT, aid2 INT, PRIMARY KEY (bid))").unwrap();
+        sql.execute("CREATE TABLE chr_a (aid INT, nm TEXT, PRIMARY KEY (aid))").unwrap();
+        sql.execute("INSERT INTO chr_b (bid = 1, aid2 = 1)").unwrap();
+        sql.execute("INSERT INTO chr_a (aid = 1, nm = 'ada')").unwrap();
+        // Reversed ON ordering (right table's column FIRST) — used to bind
+        // the sides positionally and silently return zero rows.
+        let res = sql
+            .execute("SELECT nm FROM chr_b b JOIN chr_a a ON a.aid = b.aid2")
+            .unwrap();
+        assert_eq!(res.rows, vec![mk_row(&[("nm", Value::Text("ada".into()))])]);
+        // Standard ordering still works.
+        let res = sql
+            .execute("SELECT nm FROM chr_b b JOIN chr_a a ON b.aid2 = a.aid")
+            .unwrap();
+        assert_eq!(res.rows, vec![mk_row(&[("nm", Value::Text("ada".into()))])]);
+        // LEFT JOIN with the reversed ordering keeps the unmatched left row.
+        sql.execute("INSERT INTO chr_b (bid = 2, aid2 = 9)").unwrap();
+        let res = sql
+            .execute("SELECT bid, nm FROM chr_b b LEFT JOIN chr_a a ON a.aid = b.aid2")
+            .unwrap();
+        assert_eq!(res.rows.len(), 2);
+        let unmatched = res
+            .rows
+            .iter()
+            .find(|r| r.get("bid") == Some(&Value::Int(2)))
+            .unwrap();
+        assert!(matches!(unmatched.get("nm"), Some(Value::Null)));
+    }
+
+    #[test]
+    fn alter_rename_table_moves_schema_rows_and_indexes() {
+        let (_e, sql) = setup();
+        sql.execute("INSERT INTO chr_users (user_id = 1, username = 'carl', balance = 5.0)")
+            .unwrap();
+        sql.execute("CREATE INDEX idx_u ON chr_users (username)").unwrap();
+        sql.execute("ALTER TABLE chr_users RENAME TO chr_members").unwrap();
+        // The old name is gone; the new one holds the rows.
+        assert!(sql.execute("SELECT * FROM chr_users").is_err());
+        let res = sql
+            .execute("SELECT * FROM chr_members WHERE user_id = 1")
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        // The index moved WITH the table — and its entries point at the new
+        // name (the payload rewrite is what makes the lookup work).
+        let res = sql
+            .execute("SELECT user_id FROM chr_members WHERE username = 'carl'")
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert!(res.execution_plan.contains("IndexScan"), "plan: {}", res.execution_plan);
+        // Rename onto an existing table is rejected.
+        assert!(sql.execute("ALTER TABLE chr_orders RENAME TO chr_members").is_err());
+        // SHOW TABLES lists the new name exactly once.
+        let res = sql.execute("SHOW TABLES").unwrap();
+        assert_eq!(
+            res.rows
+                .iter()
+                .filter(|r| r.get("table_name")
+                    == Some(&Value::Text("chr_members".into())))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn instant_add_column_reads_null_on_old_rows() {
+        let (_e, sql) = setup();
+        sql.execute("INSERT INTO chr_users (user_id = 1, username = 'ada', balance = 9.0)")
+            .unwrap();
+        // Instant metadata-only ADD COLUMN: old rows must read the new
+        // column as NULL (documented v3.9 behaviour — previously the
+        // projection simply skipped the missing field).
+        sql.execute("ALTER TABLE chr_users ADD COLUMN note TEXT").unwrap();
+        let res = sql
+            .execute("SELECT user_id, note FROM chr_users WHERE user_id = 1")
+            .unwrap();
+        assert_eq!(res.rows[0].get("user_id"), Some(&Value::Int(1)));
+        assert_eq!(res.rows[0].get("note"), Some(&Value::Null));
+        // SELECT * carries the column too (NULL), and new rows write it.
+        sql.execute("INSERT INTO chr_users (user_id = 2, username = 'bob', balance = 1.0, note = 'hi')")
+            .unwrap();
+        let res = sql.execute("SELECT note FROM chr_users").unwrap();
+        let notes: Vec<&Value> = res.rows.iter().map(|r| r.get("note").unwrap()).collect();
+        assert_eq!(notes, vec![&Value::Null, &Value::Text("hi".into())]);
     }

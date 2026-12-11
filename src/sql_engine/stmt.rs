@@ -19,6 +19,11 @@ pub enum Stmt {
         joins: Vec<JoinSpec>,
         where_clause: Option<Expr>,
         group_by: Vec<String>,
+        /// v4.2 grouping sets (ROLLUP / CUBE / WITH ROLLUP): empty for a
+        /// plain GROUP BY; otherwise one set per super-aggregate level.
+        /// `group_by` keeps the declared column list for validation and
+        /// NULL-marker insertion; the sets drive the actual aggregation.
+        grouping: Vec<Vec<String>>,
         having: Option<Expr>,
         order_by: Vec<(String, bool)>, // (column / aggregate name, asc)
         limit: Option<usize>,
@@ -109,8 +114,14 @@ pub enum Stmt {
     /// v3.6: `WITH name AS (SELECT ...) [, name2 AS (...)] SELECT ...` —
     /// common table expressions. Each CTE is materialised once into a
     /// statement-scoped temp store and referenced like a table.
+    /// v4.2: `WITH RECURSIVE` — a CTE whose definition is `base UNION [ALL]
+    /// recursive` is evaluated iteratively (the recursive side sees only
+    /// the previous round's rows; iteration stops on an empty round).
     Cte {
         ctes: Vec<(String, Stmt)>,
+        /// v4.2: WITH RECURSIVE — iterative materialisation per CTE whose
+        /// definition is a UNION of a base and a self-referencing side.
+        recursive: bool,
         body: Box<Stmt>,
     },
     /// v3.9 Online DDL: instant metadata-only `ALTER TABLE t ADD COLUMN c T`
@@ -123,6 +134,10 @@ pub enum Stmt {
         col_default: Option<String>,
     },
     /// CMS edition: `ALTER TABLE t DROP COLUMN c` (dbDelta revert path).
+    /// Metadata-only: the column disappears from the schema (and from every
+    /// projection), stale bytes inside old row payloads are ignored by
+    /// readers and physically removed on the next rewrite of each row.
+    /// Secondary indexes on the column are swept.
     DropColumn {
         table: String,
         column: String,
@@ -137,6 +152,57 @@ pub enum Stmt {
         new_name: Option<String>,
         col_type: ColumnType,
         col_default: Option<String>,
+    },
+    /// v4.2 full online DDL: `ALTER TABLE t <action>` — RENAME COLUMN and
+    /// RENAME TO reach this form (ADD / DROP / MODIFY / CHANGE parse into the
+    /// top-level CMS forms above); every action rewrites the schema and all
+    /// row payloads in ONE atomic WAL batch (v4.2.1 semantics).
+    AlterTable {
+        table: String,
+        action: AlterAction,
+    },
+}
+
+/// v4.2: the action part of an `ALTER TABLE` statement.
+#[derive(Debug, Clone)]
+pub(crate) enum AlterAction {
+    /// `ADD [COLUMN] c T` — metadata-only and instant (v3.9 behaviour kept).
+    AddColumn {
+        column: String,
+        col_type: ColumnType,
+    },
+    /// `DROP [COLUMN] c` — metadata-only: the column disappears from the
+    /// schema (and from every projection), stale bytes inside old row
+    /// payloads are ignored by readers and physically removed on the next
+    /// rewrite of each row. Secondary indexes on the column are swept.
+    DropColumn {
+        column: String,
+    },
+    /// `RENAME COLUMN a TO b` — one atomic batch rewrites the schema plus
+    /// every row payload that carries the old key and the secondary index
+    /// built over it.
+    RenameColumn {
+        old: String,
+        new: String,
+    },
+    /// `MODIFY [COLUMN] c T` — every stored value is converted to the new
+    /// type. All rows are converted in memory first; a single inconvertible
+    /// value aborts the whole statement before anything is written.
+    ModifyColumn {
+        column: String,
+        col_type: ColumnType,
+    },
+    /// `CHANGE [COLUMN] a b T` — rename + type conversion in one pass.
+    ChangeColumn {
+        old: String,
+        new: String,
+        col_type: ColumnType,
+    },
+    /// `RENAME TO t2` (v4.2.1) — one atomic batch moves the schema row,
+    /// every row key and every secondary-index prefix (entries are rewritten
+    /// to point at the new name); FKs in other tables are re-pointed.
+    RenameTable {
+        to: String,
     },
 }
 
@@ -231,11 +297,19 @@ pub(crate) enum SelectItem {
         rendered: String,
     },
     /// v3.6: window function `ROW_NUMBER() / RANK() / DENSE_RANK() OVER
-    /// (PARTITION BY ... ORDER BY ...)` computed over the filtered row set.
+    /// (PARTITION BY ... ORDER BY ...)`; v4.2 adds aggregate window
+    /// functions (SUM/COUNT/AVG/MIN/MAX over a frame) and ROWS/RANGE
+    /// frames. Computed AFTER aggregation (standard SQL order): over the
+    /// grouped rows when GROUP BY/aggregates are present, else over the
+    /// filtered row set.
     Window {
         func: WindowFunc,
         partition: Vec<String>,
         order: Vec<(String, bool)>,
+        /// v4.2: optional explicit `ROWS BETWEEN ... AND ...` / `RANGE ...`
+        /// frame; None = the standard default (whole partition without
+        /// ORDER BY, RANGE UNBOUNDED PRECEDING..CURRENT ROW with it).
+        frame: Option<WindowFrame>,
         /// Canonical rendering used as the internal row key.
         canonical: String,
         /// Output column name: alias if given, else the canonical rendering.
@@ -243,20 +317,59 @@ pub(crate) enum SelectItem {
     },
 }
 
-/// v3.6 ranking window functions.
+/// v4.2: one bound of a window frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameBound {
+    UnboundedPreceding,
+    /// `ROWS n PRECEDING` (n >= 0; 0 == CURRENT ROW).
+    Preceding(i64),
+    CurrentRow,
+    /// `ROWS n FOLLOWING` (n >= 0; 0 == CURRENT ROW).
+    Following(i64),
+    UnboundedFollowing,
+}
+
+/// v4.2: explicit window frame (`ROWS`/`RANGE` between two bounds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowFrame {
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+/// v3.6 ranking window functions; v4.2 adds aggregates used as window
+/// functions (`SUM(x) OVER (...)` etc. — the frame determines the peers).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WindowFunc {
     RowNumber,
     Rank,
     DenseRank,
+    /// An aggregate evaluated per row over the window frame. `arg == None`
+    /// is only valid for COUNT(*).
+    Agg {
+        func: AggFunc,
+        arg: Option<String>,
+    },
 }
 
 impl WindowFunc {
-    pub(super) fn name(&self) -> &'static str {
+    /// Function name for plan/canonical rendering (aggregate style for the
+    /// Agg variant, e.g. `SUM(total)`).
+    pub(super) fn render_name(&self) -> String {
         match self {
-            WindowFunc::RowNumber => "ROW_NUMBER",
-            WindowFunc::Rank => "RANK",
-            WindowFunc::DenseRank => "DENSE_RANK",
+            WindowFunc::RowNumber => "ROW_NUMBER".to_string(),
+            WindowFunc::Rank => "RANK".to_string(),
+            WindowFunc::DenseRank => "DENSE_RANK".to_string(),
+            WindowFunc::Agg { func, arg } => format!(
+                "{}({})",
+                match func {
+                    AggFunc::Count => "COUNT",
+                    AggFunc::Sum => "SUM",
+                    AggFunc::Avg => "AVG",
+                    AggFunc::Min => "MIN",
+                    AggFunc::Max => "MAX",
+                },
+                arg.as_deref().unwrap_or("*")
+            ),
         }
     }
     pub(super) fn from_name(name: &str) -> Option<Self> {
@@ -266,6 +379,10 @@ impl WindowFunc {
             "DENSE_RANK" => Some(WindowFunc::DenseRank),
             _ => None,
         }
+    }
+    /// True for ranking functions (their value never depends on the frame).
+    pub(super) fn is_ranking(&self) -> bool {
+        !matches!(self, WindowFunc::Agg { .. })
     }
 }
 

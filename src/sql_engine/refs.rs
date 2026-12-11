@@ -66,7 +66,7 @@ pub(super) fn collect_stmt_tables(stmt: &Stmt, out: &mut Vec<String>) -> Result<
             collect_stmt_tables(left, out)?;
             collect_stmt_tables(right, out)?;
         }
-        Stmt::Cte { ctes, body } => {
+        Stmt::Cte { ctes, body, .. } => {
             for (_, def) in ctes {
                 collect_stmt_tables(def, out)?;
             }
@@ -76,7 +76,13 @@ pub(super) fn collect_stmt_tables(stmt: &Stmt, out: &mut Vec<String>) -> Result<
         Stmt::ShowStorage { table, .. } => out.push(table.clone()),
         Stmt::AddColumn { table, .. } => out.push(table.clone()),
         Stmt::ModifyColumn { table, .. } => out.push(table.clone()),
-        Stmt::Insert { table, rows, on_conflict, ignore: _ } => {
+        Stmt::AlterTable { table, .. } => out.push(table.clone()),
+        Stmt::Insert {
+            table,
+            rows,
+            on_conflict,
+            ignore: _,
+        } => {
             out.push(table.clone());
             // Column values are literals; no table refs beyond the target.
             if let Some(OnConflict::DoUpdate { assignments }) = on_conflict {
@@ -201,7 +207,7 @@ pub(super) fn collect_stmt_columns(stmt: &Stmt, out: &mut Vec<String>) -> Result
                 }
             }
         }
-        Stmt::Cte { ctes, body } => {
+        Stmt::Cte { ctes, body, .. } => {
             for (_, def) in ctes {
                 collect_stmt_columns(def, out)?;
             }

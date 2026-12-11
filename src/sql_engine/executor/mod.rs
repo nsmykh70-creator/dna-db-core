@@ -348,6 +348,7 @@ impl SqlEngine {
                 joins,
                 where_clause,
                 group_by,
+                grouping,
                 having,
                 order_by,
                 limit,
@@ -359,6 +360,7 @@ impl SqlEngine {
                 &joins,
                 where_clause,
                 &group_by,
+                &grouping,
                 having,
                 &order_by,
                 limit,
@@ -372,7 +374,7 @@ impl SqlEngine {
                 limit,
                 offset,
             } => self.exec_union(*left, *right, all, order_by, limit, offset),
-            Stmt::Cte { ctes, body } => self.exec_cte(ctes, *body, tx),
+            Stmt::Cte { ctes, recursive, body } => self.exec_cte(ctes, recursive, *body, tx),
             Stmt::ShowTables => self.exec_show_tables(),
             Stmt::ShowStorage { table, pk } => self.exec_show_storage(&table, pk.as_ref()),
             Stmt::Tx { action } => self.exec_tx(action, tx),
@@ -490,6 +492,7 @@ impl SqlEngine {
                 col_type,
                 col_default.as_deref(),
             ),
+            Stmt::AlterTable { table, action } => self.exec_alter_table(&table, &action),
             Stmt::Explain(inner) => self.exec_explain(*inner),
         }
     }
@@ -519,6 +522,7 @@ impl SqlEngine {
                 joins,
                 where_clause,
                 group_by,
+                grouping,
                 having,
                 order_by,
                 limit,
@@ -531,6 +535,7 @@ impl SqlEngine {
                     &joins,
                     where_clause,
                     &group_by,
+                    &grouping,
                     having,
                     &order_by,
                     limit,
@@ -582,6 +587,26 @@ impl SqlEngine {
             Stmt::DropColumn { table, column } => {
                 format!("AlterTable({} DROP COLUMN {})", table, column)
             }
+            Stmt::AlterTable { table, action } => match action {
+                crate::sql_engine::AlterAction::RenameColumn { old, new } => {
+                    format!("AlterTable({} RENAME COLUMN {} TO {})", table, old, new)
+                }
+                crate::sql_engine::AlterAction::RenameTable { to } => {
+                    format!("AlterTable({} RENAME TO {})", table, to)
+                }
+                crate::sql_engine::AlterAction::AddColumn { column, .. } => {
+                    format!("AlterTable({} ADD COLUMN {})", table, column)
+                }
+                crate::sql_engine::AlterAction::DropColumn { column } => {
+                    format!("AlterTable({} DROP COLUMN {})", table, column)
+                }
+                crate::sql_engine::AlterAction::ModifyColumn { column, .. } => {
+                    format!("AlterTable({} MODIFY COLUMN {})", table, column)
+                }
+                crate::sql_engine::AlterAction::ChangeColumn { old, new, .. } => {
+                    format!("AlterTable({} CHANGE COLUMN {} TO {})", table, old, new)
+                }
+            },
             Stmt::Insert {
                 table,
                 rows,
@@ -685,7 +710,7 @@ impl SqlEngine {
                 None => format!("AlterTable({} MODIFY COLUMN {})", table, column),
             },
             Stmt::Tx { action } => format!("Tx({:?})", action),
-            Stmt::Cte { ctes, body } => format!(
+            Stmt::Cte { ctes, recursive, body } => format!(
                 "CTE({}) {}",
                 ctes.iter()
                     .map(|(n, _)| n.clone())
