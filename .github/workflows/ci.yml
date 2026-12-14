@@ -28,13 +28,7 @@ jobs:
         run: cargo build --release
 
       - name: Все Rust-тесты
-        run: |
-          set -o pipefail
-          RUST_BACKTRACE=1 cargo test --release 2>&1 | tee /tmp/test_plain.log || {
-            echo "### plain release failure tail" >> "$GITHUB_STEP_SUMMARY"
-            tail -c 8000 /tmp/test_plain.log >> "$GITHUB_STEP_SUMMARY" || true
-            exit 1
-          }
+        run: cargo test --release
 
       - name: Линт (clippy, release, все таргеты)
         run: cargo clippy --release --all-targets
@@ -61,13 +55,7 @@ jobs:
         run: cargo build --features cms
 
       - name: Все тесты с feature cms
-        run: |
-          set -o pipefail
-          RUST_BACKTRACE=1 cargo test --features cms 2>&1 | tee /tmp/test_cms.log || {
-            echo "### cms failure tail" >> "$GITHUB_STEP_SUMMARY"
-            tail -c 8000 /tmp/test_cms.log >> "$GITHUB_STEP_SUMMARY" || true
-            exit 1
-          }
+        run: cargo test --features cms
 
       - name: Обычная сборка без cms не должна ломаться
         run: cargo check
