@@ -33,12 +33,17 @@ impl SqlEngine {
             let violation = match v {
                 Value::Null => false,
                 Value::Text(s) | Value::Dna(s) => {
+                    // MySQL matches ENUM/SET case-insensitively (default
+                    // collation). This also makes the plain build behave
+                    // like the cms build: the DNA literal sniff maps pure
+                    // ACGT strings to Dna("A") there ('a' → Dna("A")), and
+                    // the declared list still matches.
                     let ok = if meta.is_set {
                         s.split(',')
                             .filter(|p| !p.is_empty())
-                            .all(|p| meta.values.iter().any(|m| m == p))
+                            .all(|p| meta.values.iter().any(|m| m.eq_ignore_ascii_case(p)))
                     } else {
-                        meta.values.iter().any(|m| m == s)
+                        meta.values.iter().any(|m| m.eq_ignore_ascii_case(s))
                     };
                     !ok
                 }

@@ -13,7 +13,8 @@ Roadmap P0 universality batch (UNIVERSALITY_RU.md, P0 items 2–4):
   SHOW CREATE TABLE round-trips named constraints verbatim.
 - **ENUM('a','b') / SET('x','y')** — the allowed-value list is captured into
   `schema.enum_constraints` and enforced on write (SET validates every
-  comma-separated member); errno **1265**. Storage stays TEXT; SHOW CREATE
+  comma-separated member); matching is case-insensitive per MySQL's default
+  collation, errno **1265**. Storage stays TEXT; SHOW CREATE
   TABLE / mysqldump reproduce the declaration.
 - **BOOLEAN / BOOL alias** — MySQL tinyint(1) semantics: TRUE = 1,
   FALSE = 0 (literals in VALUES and operand position).
