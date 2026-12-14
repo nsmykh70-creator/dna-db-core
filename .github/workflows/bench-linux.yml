@@ -43,8 +43,9 @@ jobs:
           # (флейк с 2026-12-11) — 5 попыток с паузой, иначе шаг честно красный.
           ok=""
           for i in 1 2 3 4 5; do
-            if sudo apt-get update && sudo apt-get install -y mysql-server; then ok=1; break; fi
+            sudo apt-get update > /tmp/apt_upd.log 2>&1 && sudo apt-get install -y mysql-server > /tmp/apt.log 2>&1 && { ok=1; break; }
             echo "::warning::apt attempt $i failed, retrying in 15s"
+            tail -c 1600 /tmp/apt.log | fold -w 700 | while IFS= read -r line; do echo "::error::$line"; done
             sleep 15
           done
           [ -n "$ok" ] || { echo "::error::mysql-server install failed after 5 attempts"; exit 1; }
@@ -66,8 +67,9 @@ jobs:
         run: |
           ok=""
           for i in 1 2 3 4 5; do
-            if sudo apt-get update && sudo apt-get install -y postgresql postgresql-contrib; then ok=1; break; fi
+            sudo apt-get install -y postgresql postgresql-contrib > /tmp/apt_pg.log 2>&1 && { ok=1; break; }
             echo "::warning::apt attempt $i failed, retrying in 15s"
+            tail -c 1600 /tmp/apt_pg.log | fold -w 700 | while IFS= read -r line; do echo "::error::$line"; done
             sleep 15
           done
           [ -n "$ok" ] || { echo "::error::postgresql install failed after 5 attempts"; exit 1; }
