@@ -1,5 +1,46 @@
 # Changelog
 
+## v4.4.0 (2026-12) — row constraints: CHECK, ENUM/SET, BOOLEAN, JSON
+
+Roadmap P0 universality batch (UNIVERSALITY_RU.md, P0 items 2–4):
+
+- **CHECK constraints** — column-level (`col T CHECK (expr)`), table-level
+  (`CHECK (expr)`) and MySQL-named (`CONSTRAINT name CHECK (expr)`),
+  evaluated on INSERT / UPDATE / `ON CONFLICT DO UPDATE` against the final
+  row (AUTO_INCREMENT, DEFAULT fill and type coercion already applied).
+  NULL / UNKNOWN passes — MySQL three-valued CHECK semantics. Wire clients
+  get errno **3819**. Canonical expression text persists in the schema and
+  SHOW CREATE TABLE round-trips named constraints verbatim.
+- **ENUM('a','b') / SET('x','y')** — the allowed-value list is captured into
+  `schema.enum_constraints` and enforced on write (SET validates every
+  comma-separated member); errno **1265**. Storage stays TEXT; SHOW CREATE
+  TABLE / mysqldump reproduce the declaration.
+- **BOOLEAN / BOOL alias** — MySQL tinyint(1) semantics: TRUE = 1,
+  FALSE = 0 (literals in VALUES and operand position).
+- **JSON columns** — TEXT-backed with write-time validation
+  (serde_json; errno **3141** "Invalid JSON text") and the
+  `JSON_EXTRACT(col, '$.a.b[0]')` / `JSON_UNQUOTE(...)` scalar functions
+  (`->>` ≙ JSON_UNQUOTE(JSON_EXTRACT(...))). JSON survives the gate's
+  normalized DDL unchanged.
+- **Gate round-trip & hygiene** — ALTER MODIFY/CHANGE resets the ENUM/SET
+  list of the redeclared column (MySQL redeclaration semantics);
+  DROP COLUMN sweeps ENUM/CHECK/JSON metadata that references it;
+  ALTER RENAME carries the enum/json metadata over. Fixed on the way: the
+  gate's type parser consumed a later `CHECK (expr)` paren group as the
+  type length (`float(price>=0)`).
+- **Honest limits (documented)** — JSON is not a first-class type yet (no
+  path index, no `->` operator sugar, path functions only in scalar
+  position); CHECK expressions are re-parsed per written row (cheap for
+  CMS traffic); MODIFY to/from ENUM drops the value list until
+  `Stmt::ModifyColumn` threads the parsed meta (follow-up).
+
+New tests: `tests/row_constraints_tests.rs` — 11 tests (ENUM/SET enforcement,
+BOOLEAN alias, CHECK insert/update/upsert + NULL semantics, named
+constraints, reopen persistence, gate SHOW-CREATE round-trip, JSON
+validation + JSON_EXTRACT/JSON_UNQUOTE). Both build configurations stay
+green: `cargo build` (plain) and `cargo build --features cms`
+(**383 passed; 0 failed**).
+
 ## v4.3.0 (2026-12) — unified release: CMS Edition + v4.2 core
 
 The `cms-edition` branch and `main` (v4.2.0/v4.2.1) are merged into a single

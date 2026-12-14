@@ -318,6 +318,30 @@ pub struct SecondaryIndexMeta {
     pub unique: bool,
 }
 
+/// v4.4: ENUM('a','b') / SET('x','y') declaration captured from CREATE TABLE.
+/// The storage type stays `ColumnType::Text`; the allowed-value list is
+/// enforced on write (INSERT / UPDATE / upsert) by `validate_row_constraints`.
+/// Older persisted schemas decode with an empty map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnumSetMeta {
+    /// Allowed values in declaration order (ENUM) / allowed members (SET).
+    pub values: Vec<String>,
+    /// true = SET (comma-separated member list), false = ENUM (whole value).
+    pub is_set: bool,
+}
+
+/// v4.4: CHECK constraint (column-level and table-level). The expression is
+/// stored in canonical SQL text (re-parseable by the expression grammar) and
+/// evaluated on write; NULL / UNKNOWN passes, exactly like MySQL's
+/// three-valued semantics. Older persisted schemas decode with an empty Vec.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckConstraintMeta {
+    /// Generated (`chk_<table>_<n>`) or user-provided (`CONSTRAINT name`) name.
+    pub name: String,
+    /// Canonical SQL expression text (columns refer to the row being written).
+    pub expr_sql: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChromosomeTable {
     pub name: String,
@@ -359,6 +383,19 @@ pub struct ChromosomeTable {
     /// older persisted schemas decodable.
     #[serde(default)]
     pub column_defaults: BTreeMap<String, String>,
+    /// v4.4: ENUM/SET declarations (column -> allowed values), enforced on
+    /// write. Older persisted schemas decode with an empty map.
+    #[serde(default)]
+    pub enum_constraints: BTreeMap<String, EnumSetMeta>,
+    /// v4.4: CHECK constraints, evaluated on write (NULL/UNKNOWN passes).
+    /// Older persisted schemas decode with an empty Vec.
+    #[serde(default)]
+    pub check_constraints: Vec<CheckConstraintMeta>,
+    /// v4.4: JSON columns (TEXT-backed) — values are validated on write
+    /// (`serde_json`), read through JSON_EXTRACT / JSON_UNQUOTE. Older
+    /// persisted schemas decode with an empty Vec.
+    #[serde(default)]
+    pub json_columns: Vec<String>,
 }
 
 impl ChromosomeTable {
@@ -373,6 +410,9 @@ impl ChromosomeTable {
             secondary_indexes: Vec::new(),
             auto_increment_column: None,
             column_defaults: BTreeMap::new(),
+            enum_constraints: BTreeMap::new(),
+            check_constraints: Vec::new(),
+            json_columns: Vec::new(),
         }
     }
 

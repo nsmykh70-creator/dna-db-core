@@ -20,6 +20,9 @@ impl SParser {
             STok::Float(f) => Ok(Value::Float(f)),
             STok::Str(s) => Ok(typed_string_literal(&s)),
             STok::Ident(s) if s.eq_ignore_ascii_case("NULL") => Ok(Value::Null),
+            // MySQL TRUE/FALSE literals (BOOLEAN columns): TRUE = 1, FALSE = 0.
+            STok::Ident(s) if s.eq_ignore_ascii_case("TRUE") => Ok(Value::Int(1)),
+            STok::Ident(s) if s.eq_ignore_ascii_case("FALSE") => Ok(Value::Int(0)),
             // MySQL pseudo-literals usable in VALUES / DEFAULT:
             // CURRENT_TIMESTAMP [()], CURRENT_DATE [()], CURRENT_TIME [()].
             // Joomla's seed data (base.sql) writes CURRENT_TIMESTAMP().
@@ -114,6 +117,14 @@ impl SParser {
     // expression parsing (same shape as DnaQL)
     pub(super) fn parse_expr(&mut self) -> Result<Expr, String> {
         self.parse_or()
+    }
+
+    /// v4.4 CHECK constraints: parse one expression and render canonical SQL
+    /// text (`expr_to_sql`) that the schema persists and the write path
+    /// re-parses for evaluation on INSERT/UPDATE.
+    pub(super) fn capture_expr_sql(&mut self) -> Result<String, String> {
+        let e = self.parse_expr()?;
+        Ok(super::super::index_scan::expr_to_sql(&e))
     }
     pub(super) fn parse_or(&mut self) -> Result<Expr, String> {
         self.enter()?;
@@ -451,6 +462,11 @@ impl SParser {
                 self.next();
                 if s.eq_ignore_ascii_case("NULL") {
                     Ok(Expr::Literal(Value::Null))
+                } else if s.eq_ignore_ascii_case("TRUE") {
+                    // MySQL TRUE/FALSE literals in operand position.
+                    Ok(Expr::Literal(Value::Int(1)))
+                } else if s.eq_ignore_ascii_case("FALSE") {
+                    Ok(Expr::Literal(Value::Int(0)))
                 } else if matches!(self.peek(), STok::Dot) {
                     // qualified: alias.col -> col
                     self.next();

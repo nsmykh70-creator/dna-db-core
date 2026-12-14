@@ -91,9 +91,63 @@ impl SParser {
                     target_locus_column: target_col,
                     on_delete_cascade,
                 });
+            } else if self.kw("CHECK") {
+                // v4.4 table-level `CHECK (expr)` — MariaDB dump emission;
+                // evaluated on write, NULL/UNKNOWN passes (3-valued logic).
+                self.expect(STok::LParen)?;
+                let expr_sql = self.capture_expr_sql()?;
+                self.expect(STok::RParen)?;
+                t.check_constraints.push(CheckConstraintMeta {
+                    name: format!("chk_{}_{}", t.name, t.check_constraints.len() + 1),
+                    expr_sql,
+                });
+            } else if self.kw("CONSTRAINT") {
+                // MySQL `CONSTRAINT name CHECK (…)` / `CONSTRAINT name
+                // FOREIGN KEY …` (mysqldump/mariadb-dump emission). The FK
+                // name itself is not retained (positional FKs in the engine).
+                let cname = self.ident()?;
+                if self.kw("CHECK") {
+                    self.expect(STok::LParen)?;
+                    let expr_sql = self.capture_expr_sql()?;
+                    self.expect(STok::RParen)?;
+                    t.check_constraints
+                        .push(CheckConstraintMeta { name: cname, expr_sql });
+                } else if self.kw("FOREIGN") {
+                    self.expect_kw("KEY")?;
+                    self.expect(STok::LParen)?;
+                    let col = self.ident()?;
+                    self.expect(STok::RParen)?;
+                    self.expect_kw("REFERENCES")?;
+                    let target = self.ident()?;
+                    self.expect(STok::LParen)?;
+                    let target_col = self.ident()?;
+                    self.expect(STok::RParen)?;
+                    let on_delete_cascade = if self.kw("ON") {
+                        self.expect_kw("DELETE")?;
+                        if self.kw("CASCADE") {
+                            true
+                        } else {
+                            self.kw("RESTRICT");
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    fks.push(ForeignKeyConstraint {
+                        column: col,
+                        target_chromosome: target,
+                        target_locus_column: target_col,
+                        on_delete_cascade,
+                    });
+                } else {
+                    return Err(format!(
+                        "SQL: unsupported CONSTRAINT '{}' form in CREATE TABLE",
+                        cname
+                    ));
+                }
             } else {
                 let col = self.ident()?;
-                let ty = self.parse_column_type()?;
+                let (ty, enum_meta, is_json) = self.parse_column_type()?;
                 // MySQL-dialect column flags in any order
                 // (UNSIGNED NOT NULL DEFAULT '…' AUTO_INCREMENT …).
                 // AUTO_INCREMENT records the sequence column (exec_insert_tx
@@ -210,6 +264,24 @@ impl SParser {
                             });
                             continue;
                         }
+                        // v4.4: column-level inline `CHECK (expr)` (MySQL 8
+                        // SHOW CREATE emission) — kept in schema meta and
+                        // evaluated on write.
+                        if self.kw("CHECK") {
+                            self.expect(STok::LParen)?;
+                            let expr_sql = self.capture_expr_sql()?;
+                            self.expect(STok::RParen)?;
+                            t.check_constraints.push(CheckConstraintMeta {
+                                name: format!(
+                                    "chk_{}_{}_{}",
+                                    t.name,
+                                    col,
+                                    t.check_constraints.len() + 1
+                                ),
+                                expr_sql,
+                            });
+                            continue;
+                        }
                         if self.kw("CHARACTER") {
                             self.kw("SET");
                             let _ = self.ident();
@@ -244,6 +316,12 @@ impl SParser {
                     if let Some(d) = effective {
                         t.column_defaults.insert(col.clone(), d);
                     }
+                }
+                if let Some(m) = enum_meta {
+                    t.enum_constraints.insert(col.clone(), m);
+                }
+                if is_json {
+                    t.json_columns.push(col.clone());
                 }
                 t.add_column(col, ty);
             }
@@ -335,10 +413,15 @@ impl SParser {
     /// longtext/decimal/...), consuming optional `(n)` lengths. The SQL
     /// surface is identical in every build — the cms feature gates wire
     /// dialects and shims, never the grammar.
-    pub(super) fn parse_column_type(&mut self) -> Result<ColumnType, String> {
+    /// v4.4: returns `(type, enum_set_meta, is_json)` — ENUM/SET carry the
+    /// allowed value list (enforced on write), JSON columns are TEXT-backed
+    /// with write-time validation; everything else returns `(ty, None, false)`.
+    pub(super) fn parse_column_type(
+        &mut self,
+    ) -> Result<(ColumnType, Option<EnumSetMeta>, bool), String> {
         if self.kw("INT") || self.kw("INTEGER") || self.kw("INT64") {
             self.consume_type_len()?;
-            Ok(ColumnType::Int64)
+            Ok((ColumnType::Int64, None, false))
         } else if self.kw("FLOAT") || self.kw("FLOAT64") || self.kw("DOUBLE") {
             // MySQL synonym: `DOUBLE PRECISION` (MediaWiki page_random).
             self.kw("PRECISION");
@@ -346,48 +429,74 @@ impl SParser {
             // (OpenCart's currency.value) — precision is advisory, the
             // engine stores IEEE doubles.
             self.consume_type_len()?;
-            Ok(ColumnType::Float64)
+            Ok((ColumnType::Float64, None, false))
         } else if self.kw("TEXT") || self.kw("VARCHAR") || self.kw("STRING") {
             self.consume_type_len()?; // VARCHAR(191), TEXT(65535)
-            Ok(ColumnType::Text)
+            Ok((ColumnType::Text, None, false))
         } else if self.kw("DNA") || self.kw("DNA2BIT") {
-            Ok(ColumnType::Dna2Bit)
+            Ok((ColumnType::Dna2Bit, None, false))
         } else if self.kw("TIMESTAMP") {
-            Ok(ColumnType::Timestamp)
+            Ok((ColumnType::Timestamp, None, false))
         } else {
             // MySQL-dialect names map onto base engine types.
             {
+                // MySQL BOOLEAN is tinyint(1): TRUE = 1, FALSE = 0 (v4.4).
+                if self.kw("BOOL") || self.kw("BOOLEAN") {
+                    self.consume_type_len()?;
+                    return Ok((ColumnType::Int64, None, false));
+                }
+                if self.kw("JSON") {
+                    // v4.4: JSON columns are TEXT-backed with write-time
+                    // validation (schema.json_columns); reads go through
+                    // JSON_EXTRACT / JSON_UNQUOTE.
+                    return Ok((ColumnType::Text, None, true));
+                }
                 if self.kw("BIGINT")
                     || self.kw("TINYINT")
                     || self.kw("SMALLINT")
                     || self.kw("MEDIUMINT")
                 {
                     self.consume_type_len()?;
-                    return Ok(ColumnType::Int64);
+                    return Ok((ColumnType::Int64, None, false));
                 }
                 if self.kw("DATETIME") || self.kw("DATE") || self.kw("TIME") {
-                    return Ok(ColumnType::Timestamp);
+                    return Ok((ColumnType::Timestamp, None, false));
                 }
-                if self.kw("ENUM") || self.kw("SET") {
-                    // ENUM('a','b') / SET('x','y') — consume the balanced
-                    // value-list parens wholesale (they contain strings).
+                let enum_set = if self.kw("ENUM") {
+                    Some(false)
+                } else if self.kw("SET") {
+                    Some(true)
+                } else {
+                    None
+                };
+                if let Some(is_set) = enum_set {
+                    // v4.4: ENUM('a','b') / SET('x','y') — capture the
+                    // allowed-value list; storage stays Text and validation
+                    // happens on write (schema.enum_constraints).
+                    let mut values: Vec<String> = Vec::new();
                     if matches!(self.peek(), STok::LParen) {
-                        let mut depth = 0usize;
+                        self.next();
                         loop {
                             match self.next() {
-                                STok::LParen => depth += 1,
-                                STok::RParen => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                }
+                                STok::Str(s) => values.push(s),
+                                STok::Int(i) => values.push(i.to_string()),
+                                STok::Comma => {}
+                                STok::RParen => break,
                                 STok::Eof => break,
-                                _ => {}
+                                other => {
+                                    return Err(format!(
+                                        "SQL: bad ENUM/SET value list item, got {:?}",
+                                        other
+                                    ))
+                                }
                             }
                         }
                     }
-                    return Ok(ColumnType::Text);
+                    return Ok((
+                        ColumnType::Text,
+                        Some(EnumSetMeta { values, is_set }),
+                        false,
+                    ));
                 }
                 if self.kw("LONGTEXT")
                     || self.kw("MEDIUMTEXT")
@@ -404,11 +513,11 @@ impl SParser {
                     || self.kw("LONGBLOB")
                 {
                     self.consume_type_len()?;
-                    return Ok(ColumnType::Text);
+                    return Ok((ColumnType::Text, None, false));
                 }
                 if self.kw("DECIMAL") || self.kw("NUMERIC") || self.kw("REAL") {
                     self.consume_type_len()?; // DECIMAL(10,2)
-                    return Ok(ColumnType::Float64);
+                    return Ok((ColumnType::Float64, None, false));
                 }
             }
             Err("SQL: unknown column type".into())

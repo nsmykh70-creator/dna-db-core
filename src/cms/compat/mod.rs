@@ -81,6 +81,15 @@ pub fn classify_error(message: &str) -> u16 {
         errno::ER_BAD_NULL_ERROR
     } else if m.contains("fk violation") {
         errno::ER_NO_REFERENCED_ROW_2
+    } else if m.contains("check constraint") && m.contains("is violated") {
+        // v4.4 CHECK constraints — MySQL 8 errno 3819.
+        errno::ER_CHECK_CONSTRAINT_VIOLATED
+    } else if m.contains("data truncated for column") {
+        // v4.4 ENUM/SET allowed-value enforcement — MySQL errno 1265.
+        errno::ER_WARN_DATA_TRUNCATED
+    } else if m.contains("invalid json text") {
+        // v4.4 JSON column write validation — MySQL errno 3141.
+        errno::ER_INVALID_JSON_TEXT
     } else if m.contains("can't drop") || m.contains("cannot drop") {
         errno::ER_CANT_DROP_FIELD_OR_KEY
     } else if m.contains("unknown column") || m.contains("no such column") {
@@ -925,7 +934,7 @@ impl CmsSqlGate {
             {
                 return; // index/constraint clauses: SHOW INDEX reads the engine
             }
-            if let Ok((col, inline_pk, inline_unique)) =
+            if let Ok((col, inline_pk, inline_unique, _inline_checks)) =
                 CmsTableMeta::parse_column_definition(seg, &meta.table)
             {
                 if inline_pk && !meta.primary_key.contains(&col.field) {
@@ -986,7 +995,7 @@ impl CmsSqlGate {
                 };
                 let old = seg[..old_end].trim_matches('`').to_string();
                 let def = seg[old_end..].trim_start();
-                let Ok((col, inline_pk, _)) =
+                let Ok((col, inline_pk, _, _)) =
                     CmsTableMeta::parse_column_definition(def, &meta.table)
                 else {
                     return;
@@ -1026,7 +1035,7 @@ impl CmsSqlGate {
                 }
             } else {
                 // MODIFY [COLUMN] <definition> — same name, new type/flags.
-                let Ok((col, inline_pk, _)) =
+                let Ok((col, inline_pk, _, _)) =
                     CmsTableMeta::parse_column_definition(seg, &meta.table)
                 else {
                     return;

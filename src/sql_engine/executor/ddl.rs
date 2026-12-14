@@ -13,6 +13,15 @@ use crate::relational::{
 };
 use std::collections::BTreeMap;
 
+/// v4.4: true when `expr_sql` references `column` as a whole identifier
+/// token (word-boundary split on non-alphanumeric/underscore characters).
+/// Used to sweep CHECK constraints whose column is being dropped.
+fn mentions_column(expr_sql: &str, column: &str) -> bool {
+    expr_sql
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|tok| tok == column)
+}
+
 impl SqlEngine {
     // ---------- statements ----------
 
@@ -373,6 +382,13 @@ impl SqlEngine {
         // CMS edition: keep the declaration-order list in sync.
         schema.column_order.retain(|c| c != column);
         schema.secondary_indexes.retain(|idx| idx.column != column);
+        // v4.4: sweep constraints that reference the dropped column (an
+        // orphaned CHECK would silently always-pass on missing-column eval).
+        schema.enum_constraints.remove(column);
+        schema.json_columns.retain(|c| c != column);
+        schema
+            .check_constraints
+            .retain(|chk| !mentions_column(&chk.expr_sql, column));
         if schema.auto_increment_column.as_deref() == Some(column) {
             schema.auto_increment_column = None;
         }
@@ -453,9 +469,21 @@ impl SqlEngine {
             if schema.primary_locus_column == column {
                 schema.primary_locus_column = renamed.to_string();
             }
+            if let Some(m) = schema.enum_constraints.remove(column) {
+                schema.enum_constraints.insert(renamed.to_string(), m);
+            }
+            if let Some(pos) = schema.json_columns.iter().position(|c| c == column) {
+                schema.json_columns[pos] = renamed.to_string();
+            }
         }
         // Type/default metadata.
         schema.columns.insert(renamed.to_string(), col_type.clone());
+        // v4.4: MODIFY/CHANGE redeclares the column — MySQL drops the old
+        // ENUM/SET list unless the new definition re-declares one. Threading
+        // the parsed list through Stmt::ModifyColumn is a v4.4 follow-up
+        // (CREATE TABLE carries the full support).
+        schema.enum_constraints.remove(renamed);
+        schema.json_columns.retain(|c| c != renamed);
         match col_default {
             Some(d) => {
                 schema

@@ -53,6 +53,17 @@ pub struct CmsIndexMeta {
     pub columns: Vec<(String, Option<u16>)>,
 }
 
+/// v4.4: CHECK constraint captured from the DDL (table-level line, inline
+/// column-level, or `CONSTRAINT name CHECK`) — SHOW CREATE TABLE / mysqldump
+/// round-trips it and the engine schema receives it through
+/// `normalized_engine_ddl` (the write path enforces it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CmsCheckMeta {
+    pub name: String,
+    /// Raw expression text between the parens, as written in the DDL.
+    pub expr: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CmsTableMeta {
     pub table: String,
@@ -60,6 +71,8 @@ pub struct CmsTableMeta {
     /// Full primary key (possibly composite; engine keys on the first col).
     pub primary_key: Vec<String>,
     pub indexes: Vec<CmsIndexMeta>,
+    /// v4.4: CHECK constraints (table-level + inline column-level).
+    pub check_constraints: Vec<CmsCheckMeta>,
     pub auto_increment_column: Option<String>,
     /// Raw table options after the closing paren (`ENGINE=InnoDB AUTO_INCREMENT=12
     /// DEFAULT CHARSET=utf8mb4 COLLATE=…`) — kept verbatim so SHOW CREATE
@@ -293,6 +306,7 @@ impl CmsTableMeta {
             columns: Vec::new(),
             primary_key: Vec::new(),
             indexes: Vec::new(),
+            check_constraints: Vec::new(),
             auto_increment_column: None,
             table_options,
         };
@@ -344,7 +358,42 @@ impl CmsTableMeta {
                     let cols = group.split(',').map(parse_key_column).collect::<Vec<_>>();
                     meta.indexes.push(CmsIndexMeta { name, unique: false, columns: cols });
                 }
-                "FOREIGN" | "CONSTRAINT" | "CHECK" => {
+                "CHECK" => {
+                    // v4.4 table-level CHECK (expr) — capture for the SHOW
+                    // CREATE round-trip and the engine schema (write-path
+                    // enforcement lives in the engine).
+                    let expr = take_paren_group(&seg)
+                        .ok_or_else(|| format!("DDL {}: CHECK without (expr)", meta.table))?;
+                    meta.check_constraints.push(CmsCheckMeta {
+                        name: format!(
+                            "chk_{}_{}",
+                            meta.table,
+                            meta.check_constraints.len() + 1
+                        ),
+                        expr,
+                    });
+                }
+                "CONSTRAINT" => {
+                    // CONSTRAINT `name` CHECK (expr) (mysqldump/mariadb-dump
+                    // emission) — capture; other CONSTRAINT forms stay
+                    // skipped (engine FKs are declared separately).
+                    let rest = seg["CONSTRAINT".len()..].trim();
+                    let Some(name_end) = rest.find(char::is_whitespace) else {
+                        return Err(format!("DDL {}: CONSTRAINT without a name", meta.table));
+                    };
+                    let cname = strip_backticks(&rest[..name_end]);
+                    let after = rest[name_end..].trim_start();
+                    if after.to_ascii_uppercase().starts_with("CHECK") {
+                        let expr = take_paren_group(after).ok_or_else(|| {
+                            format!(
+                                "DDL {}: CONSTRAINT {} CHECK without (expr)",
+                                meta.table, cname
+                            )
+                        })?;
+                        meta.check_constraints.push(CmsCheckMeta { name: cname, expr });
+                    }
+                }
+                "FOREIGN" => {
                     // Skipped in the overlay (engine FKs declared separately).
                 }
                 _ => {
@@ -355,7 +404,7 @@ impl CmsTableMeta {
                     // called directly (the gate strips backticks earlier,
                     // but the parser is also a public entry point for dump
                     // roundtrips).
-                    let (col, inline_pk, inline_unique) =
+                    let (col, inline_pk, inline_unique, inline_checks) =
                         Self::parse_column_definition(&seg, &meta.table)?;
                     if inline_pk {
                         meta.primary_key.push(col.field.clone());
@@ -369,6 +418,7 @@ impl CmsTableMeta {
                             columns: vec![(col.field.clone(), None)],
                         });
                     }
+                    meta.check_constraints.extend(inline_checks);
                     if col.auto_increment {
                         meta.auto_increment_column = Some(col.field.clone());
                     }
@@ -400,7 +450,7 @@ impl CmsTableMeta {
     pub(crate) fn parse_column_definition(
         seg: &str,
         table: &str,
-    ) -> Result<(CmsColumnMeta, bool, bool), String> {
+    ) -> Result<(CmsColumnMeta, bool, bool, Vec<CmsCheckMeta>), String> {
         let seg_trim = seg.trim_start();
         let field;
         let after_name;
@@ -432,13 +482,19 @@ impl CmsTableMeta {
         }
         type_text.push_str(&type_word.to_ascii_lowercase());
         rest = rest[type_word.len()..].trim_start();
-        if let Some(group) = take_paren_group(rest) {
-            type_text.push_str(&format!("({})", group.replace(' ', "")));
-            // Close of the FIRST paren group (skipping its own ')'):
-            // rfind would jump to a ')' inside a later quoted DEFAULT value.
-            let open = rest.find('(').unwrap_or(0);
-            let close = open + 1 + group.len() + 1;
-            rest = rest[close..].trim_start();
+        // Type length only IMMEDIATELY after the type word (`varchar(191)`).
+        // A later paren group belongs to a constraint (`float CHECK (price
+        // >= 0)`), not the type — the old scan-forward grabbed it as the
+        // length and corrupted mysql_type (v4.4 fix).
+        if rest.starts_with('(') {
+            if let Some(group) = take_paren_group(rest) {
+                type_text.push_str(&format!("({})", group.replace(' ', "")));
+                // Close of the FIRST paren group (skipping its own ')'):
+                // rfind would jump to a ')' inside a later quoted DEFAULT value.
+                let open = rest.find('(').unwrap_or(0);
+                let close = open + 1 + group.len() + 1;
+                rest = rest[close..].trim_start();
+            }
         }
         let mut col = CmsColumnMeta {
             field,
@@ -451,6 +507,7 @@ impl CmsTableMeta {
         };
         let mut inline_pk = false;
         let mut inline_unique = false;
+        let mut inline_checks: Vec<CmsCheckMeta> = Vec::new();
         // Flags loop.
         loop {
             let upper_rest = rest.to_ascii_uppercase();
@@ -497,6 +554,22 @@ impl CmsTableMeta {
                     let next = rest.split_whitespace().next().unwrap_or("");
                     rest = rest[next.len()..].trim_start();
                 }
+            } else if upper_rest.starts_with("CHECK") {
+                // v4.4: inline column-level CHECK (expr) — captured so SHOW
+                // CREATE TABLE / mysqldump round-trips it; the engine schema
+                // receives it via normalized_engine_ddl (table-level form).
+                rest = rest["CHECK".len()..].trim_start();
+                if let Some(expr) = take_paren_group(rest) {
+                    let open = rest.find('(').unwrap_or(0);
+                    let close = open + 1 + expr.len() + 1;
+                    inline_checks.push(CmsCheckMeta {
+                        name: format!("chk_{}_{}", table, col.field),
+                        expr,
+                    });
+                    rest = rest[close..].trim_start();
+                } else {
+                    rest = "";
+                }
             } else if upper_rest.starts_with("CHARACTER SET")
                 || upper_rest.starts_with("COLLATE")
                 || upper_rest.starts_with("COMMENT")
@@ -510,7 +583,7 @@ impl CmsTableMeta {
             }
         }
         col.engine_type = engine_type_of(&col.mysql_type);
-        Ok((col, inline_pk, inline_unique))
+        Ok((col, inline_pk, inline_unique, inline_checks))
     }
 
     /// SHOW FULL COLUMNS rows, dbDelta-exact: Field, Type (raw DDL text),
@@ -677,6 +750,9 @@ impl CmsTableMeta {
             }
             lines.push(l);
         }
+        for chk in &self.check_constraints {
+            lines.push(format!("  CONSTRAINT `{}` CHECK ({})", chk.name, chk.expr));
+        }
         if !self.primary_key.is_empty() {
             let cols = self
                 .primary_key
@@ -720,13 +796,27 @@ impl CmsTableMeta {
     pub fn normalized_engine_ddl(&self) -> String {
         let mut cols = Vec::new();
         for col in &self.columns {
-            let ty = match col.engine_type {
-                ColumnType::Int64 => "INT64",
-                ColumnType::Float64 => "FLOAT64",
-                ColumnType::Timestamp => "TIMESTAMP",
-                ColumnType::Text => "TEXT",
-                ColumnType::Dna2Bit => "DNA",
-                ColumnType::ForeignLink { .. } => "INT64",
+            let upper = col.mysql_type.to_ascii_uppercase();
+            let ty: String = if upper.starts_with("ENUM") || upper.starts_with("SET") {
+                // v4.4: pass the raw ENUM/SET value list through — the engine
+                // parser captures it into schema.enum_constraints and the
+                // write path enforces the allowed values.
+                col.mysql_type.clone()
+            } else if upper == "JSON" {
+                // v4.4: JSON stays JSON through the gate — the engine parser
+                // maps it onto TEXT with write-time validation
+                // (schema.json_columns).
+                col.mysql_type.clone()
+            } else {
+                match col.engine_type {
+                    ColumnType::Int64 => "INT64",
+                    ColumnType::Float64 => "FLOAT64",
+                    ColumnType::Timestamp => "TIMESTAMP",
+                    ColumnType::Text => "TEXT",
+                    ColumnType::Dna2Bit => "DNA",
+                    ColumnType::ForeignLink { .. } => "INT64",
+                }
+                .to_string()
             };
             let mut def = format!("{} {}", col.field, ty);
             if col.not_null {
@@ -739,6 +829,20 @@ impl CmsTableMeta {
         }
         if let Some(pk) = self.primary_key.first() {
             cols.push(format!("PRIMARY KEY ({})", pk));
+        }
+        for chk in &self.check_constraints {
+            // Named constraints (`CONSTRAINT x CHECK …`) keep their name so
+            // errno-3819 messages stay stable across dump round-trips;
+            // inline/auto-named CHECKs render bare (the engine auto-names
+            // them chk_<table>_<n>).
+            let auto_prefix = format!("chk_{}_", self.table);
+            if chk.name == format!("chk_{}", self.table)
+                || chk.name.starts_with(&auto_prefix)
+            {
+                cols.push(format!("CHECK ({})", chk.expr));
+            } else {
+                cols.push(format!("CONSTRAINT {} CHECK ({})", chk.name, chk.expr));
+            }
         }
         format!(
             "CREATE TABLE IF NOT EXISTS {} ({})",

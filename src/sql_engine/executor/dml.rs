@@ -10,10 +10,73 @@
 
 use super::*;
 use crate::expr::Expr;
-use crate::relational::{encode_ordered_value, ForeignKeyConstraint, RowCodec, Value};
+use crate::relational::{
+    encode_ordered_value, ChromosomeTable, ForeignKeyConstraint, RowCodec, Value,
+};
 use std::collections::BTreeMap;
 
 impl SqlEngine {
+    /// v4.4: ENUM/SET allowed-value lists and CHECK constraints, evaluated
+    /// against the final row (AUTO_INCREMENT / DEFAULT fill / coercion
+    /// already applied). Sparse rows are completed with NULLs for evaluation,
+    /// so `CHECK (col IS NOT NULL)` behaves like MySQL on omitted nullable
+    /// columns. NULL and UNKNOWN pass (three-valued CHECK semantics); error
+    /// texts use MySQL wording so the cms gate maps errno (1265 / 3819).
+    pub(crate) fn validate_row_constraints(
+        schema: &ChromosomeTable,
+        row: &BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        for (col, meta) in &schema.enum_constraints {
+            let Some(v) = row.get(col) else {
+                continue;
+            };
+            let violation = match v {
+                Value::Null => false,
+                Value::Text(s) | Value::Dna(s) => {
+                    let ok = if meta.is_set {
+                        s.split(',')
+                            .filter(|p| !p.is_empty())
+                            .all(|p| meta.values.iter().any(|m| m == p))
+                    } else {
+                        meta.values.iter().any(|m| m == s)
+                    };
+                    !ok
+                }
+                _ => true,
+            };
+            if violation {
+                let kind = if meta.is_set { "SET" } else { "ENUM" };
+                return Err(format!(
+                    "Data truncated for column '{}' (value not in the declared {} list)",
+                    col, kind
+                ));
+            }
+        }
+        // v4.4: JSON columns — the stored text must be valid JSON
+        // (MySQL errno 3141 "Invalid JSON text"). NULL passes.
+        for col in &schema.json_columns {
+            if let Some(Value::Text(s) | Value::Dna(s)) = row.get(col) {
+                if serde_json::from_str::<serde_json::Value>(s).is_err() {
+                    return Err(format!("Invalid JSON text for column '{col}'"));
+                }
+            }
+        }
+        if schema.check_constraints.is_empty() {
+            return Ok(());
+        }
+        let mut eval_row = row.clone();
+        for col in schema.columns.keys() {
+            eval_row.entry(col.clone()).or_insert(Value::Null);
+        }
+        for chk in &schema.check_constraints {
+            let expr = SParser::parse_standalone_expr(&chk.expr_sql)?;
+            if let Some(Value::Int(0)) = expr.eval(&eval_row) {
+                return Err(format!("check constraint '{}' is violated", chk.name));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn exec_insert_tx(
         &self,
         table: &str,
@@ -169,6 +232,9 @@ impl SqlEngine {
                 }
                 map
             };
+            // v4.4: ENUM/SET allowed-value lists + CHECK constraints on the
+            // final row (AUTO_INCREMENT / DEFAULTs / coercion applied above).
+            Self::validate_row_constraints(&schema, &map)?;
             let key = Self::row_key_from_row(table, &schema, &map)?;
             if !seen_keys.insert(key.clone()) {
                 // v3.6: same statement hit the same PK — ON CONFLICT applies.
@@ -241,6 +307,8 @@ impl SqlEngine {
                                     .into(),
                             );
                         }
+                        // v4.4: constraints on the merged (existing + SET) row.
+                        Self::validate_row_constraints(&schema, &existing)?;
                         let payload = RowCodec::encode(
                             &existing
                                 .iter()
@@ -529,6 +597,12 @@ impl SqlEngine {
             let key = Self::row_key_from_row(table, &schema, &new_row)?;
             affected_old_keys.insert(old_key.clone());
             changes.push((old_key, row, key, new_row));
+        }
+
+        // v4.4: ENUM/SET + CHECK validation on every merged row (before any
+        // write; MySQL evaluates UPDATE constraints per candidate row).
+        for (_, _, _, new_row) in &changes {
+            Self::validate_row_constraints(&schema, new_row)?;
         }
 
         let mut new_keys = std::collections::HashSet::new();

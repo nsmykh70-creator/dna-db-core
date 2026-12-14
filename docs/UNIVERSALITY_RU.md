@@ -9,11 +9,14 @@
 **Короткий ответ.** DNA-DB универсальна как *совместимая замена MySQL для веб/CMS-нагрузок*:
 два нативных wire-протокола, SQL-конформность 32/32 на каноническом прогоне, шесть CMS
 переезжают без правки кода, эксплуатация (панель, метрики, самовосстановление) богаче ядер
-MySQL и PostgreSQL из коробки. Универсальность как *движка общего назначения* пока ограничена:
-нет JSON-типов, ссылочная целостность (FOREIGN KEY) не исполняется, нет представлений,
-триггеров и хранимых процедур. Производительность: выигрыш у MySQL в 5 фазах из 7
-(вставка 2,1×, пакет 2,6×, точечные чтения 1,8×), у PostgreSQL — в 3 из 7; честное
-отставание на многопоточной вставке (0,5× к MySQL, 0,16× к PG).
+MySQL и PostgreSQL из коробки. Универсальность как *движка общего назначения* выросла в
+v4.4.0: появились CHECK-ограничения (INSERT/UPDATE/upsert, errno 3819), ENUM/SET-списки
+допустимых значений (errno 1265), BOOLEAN-алиас и JSON-колонки (TEXT-backed, валидация
+на записи errno 3141, JSON_EXTRACT/JSON_UNQUOTE). Осталось честное частичное: FK
+исполняется только на INSERT (проверка родителя), нет ON DELETE CASCADE и UPDATE-проверок;
+нет представлений, триггеров и хранимых процедур. Производительность: выигрыш у MySQL
+в 5 фазах из 7 (вставка 2,1×, пакет 2,6×, точечные чтения 1,8×), у PostgreSQL — в 3 из 7;
+честное отставание на многопоточной вставке (0,5× к MySQL, 0,16× к PG).
 
 ---
 
@@ -41,7 +44,7 @@ v3.5.0 против живых MySQL 8.4.6 и PostgreSQL 17.11: DNA-DB 25/32 →
 
 | Возможность | DNA-DB | MySQL 8.0/8.4 | PostgreSQL 16/17 | Примечание |
 |---|---|---|---|---|
-| CREATE TABLE, PK, индексы | ✔ | ✔ | ✔ | 12 типов: INT, BIGINT, FLOAT, DOUBLE, DECIMAL, CHAR, VARCHAR, TEXT, BLOB, DATE, DATETIME, TIMESTAMP (`src/sql_engine/parser/ddl.rs`) |
+| CREATE TABLE, PK, индексы | ✔ | ✔ | ✔ | 12 базовых типов + v4.4: ENUM/SET, BOOLEAN, JSON (`src/sql_engine/parser/ddl.rs`) |
 | AUTO_INCREMENT | ✔ | ✔ | ✔ (serial) | парсер + разворот в дампах (`cms/compat/gate`) |
 | INNER/LEFT/RIGHT/FULL JOIN | ✔ | ✔ | ✔ | v3.6 (`tests/sql_v36_features.rs`) |
 | Скалярные/IN/EXISTS, коррелированные подзапросы | ✔ | ✔ | ✔ | `tests/sql_v36_features.rs` |
@@ -54,8 +57,11 @@ v3.5.0 против живых MySQL 8.4.6 и PostgreSQL 17.11: DNA-DB 25/32 →
 | UPSERT | ✔ (ON CONFLICT) | ✔ (ON DUPLICATE KEY) | ✔ | `tests/sql_v36_features.rs` |
 | **Online ALTER TABLE** (instant ADD/DROP/RENAME/MODIFY/CHANGE) | ✔ | частично (ALGORITHM=INSTANT — не все случаи) | ✗ (rewrite таблицы) | v4.2.0, один атомарный WAL-батч |
 | EXPLAIN | ✔ | ✔ | ✔ | v3.6 |
-| FOREIGN KEY (исполнение) | **частично** | ✔ | ✔ | синтаксис принимается, ссылочная целостность не исполняется — тестов нет |
-| JSON-тип | ✗ | ✔ | ✔ | в планах |
+| FOREIGN KEY (исполнение) | **частично** | ✔ | ✔ | INSERT-проверка родителя исполняется (`exec_insert_tx`); ON DELETE CASCADE и UPDATE-проверки не реализованы |
+| CHECK-ограничения | ✔ (v4.4) | ✔ | ✔ | колонковые/табличные/CONSTRAINT-named, INSERT/UPDATE/upsert, errno 3819 (`tests/row_constraints_tests.rs`) |
+| ENUM / SET | ✔ (v4.4) | ✔ | ✔ (CHECK) | списки допустимых значений исполняются на записи, errno 1265 |
+| BOOLEAN | ✔ (v4.4, tinyint(1)) | ✔ | ✔ | TRUE = 1 / FALSE = 0 |
+| JSON-тип | **частично** (v4.4) | ✔ | ✔ | TEXT-backed, валидация на записи (errno 3141), JSON_EXTRACT/JSON_UNQUOTE; без path-индексов и оператора `->` |
 | VIEW / TRIGGER / хранимые процедуры | ✗ | ✔ | ✔ | в планах |
 | SHOW DATABASES / USE | ✔ (wire) | ✔ | ✔ (\c) | `src/cms/compat/mod.rs:398` |
 
@@ -107,16 +113,22 @@ p99 точечного чтения: 0,040 мс (DNA-DB) против 0,081 (MyS
 
 ## 6. Честные ограничения
 
-1. **JSON / ENUM типы** — не реализованы (только 12 базовых типов).
-2. **FOREIGN KEY** — синтаксис принимается, но ссылочная целостность не
-   исполняется и не покрыта тестами (в планах).
-3. **VIEW, триггеры, хранимые процедуры** — не реализованы.
-4. **Движок нативного DnaQL** не имеет UNION [ALL] / FULL OUTER JOIN — они есть
+1. **JSON — частично** (v4.4): TEXT-backed с валидацией на записи и
+   JSON_EXTRACT/JSON_UNQUOTE; нет path-индексов и оператора `->`
+   (функциональный эквивалент `->>` — JSON_UNQUOTE(JSON_EXTRACT(…))).
+2. **FOREIGN KEY — частично**: INSERT-проверка родителя исполняется
+   (`exec_insert_tx`, errno 1452); ON DELETE CASCADE и UPDATE-проверки
+   не реализованы (в планах).
+3. **ENUM/SET на ALTER** — MODIFY/CHANGE сбрасывает список допустимых
+   значений переобъявляемой колонки (redeclaration semantics); полный
+   перенос parsed-meta через Stmt::ModifyColumn — follow-up.
+4. **VIEW, триггеры, хранимые процедуры** — не реализованы.
+5. **Движок нативного DnaQL** не имеет UNION [ALL] / FULL OUTER JOIN — они есть
    на SQL-поверхности и в трансляторе (honest rejections при трансляции этих
    форм в нативный DnaQL).
-5. **Многопоточная вставка** — 0,5× к MySQL и 0,16× к PG: узкое место ack-подтверждения
+6. **Многопоточная вставка** — 0,5× к MySQL и 0,16× к PG: узкое место ack-подтверждения
    strict fsync; брать батчами (×200 — и картина переворачивается: 2,6× к MySQL).
-6. Один PK на таблицу (single-PK limitation, CMS_EDITION_RU.md §4).
+7. Один PK на таблицу (single-PK limitation, CMS_EDITION_RU.md §4).
 
 ## 7. Итоговая шкала универсальности
 
@@ -125,7 +137,7 @@ p99 точечного чтения: 0,040 мс (DNA-DB) против 0,081 (MyS
 | Замена MySQL для CMS/веб | **высокая** | 2 протокола, 32/32 SQL, 6 CMS E2E, wp-cli 21/21 |
 | Совместимость клиентов | **высокая** | mysqli/PDO/wp-cli/mysqldump/psql/psycopg2/JDBC/DBeaver |
 | Эксплуатация | **выше ядер MySQL/PG** | панель, метрики, Grafana, doctor, Raft — в одном бинарнике |
-| Движок общего назначения | **средняя** | JSON/FK/views/triggers — главные пробелы |
+| Движок общего назначения | **выше средней (v4.4)** | CHECK/ENUM/SET/BOOLEAN/JSON закрыты; осталось: FK-CASCADE, views, triggers |
 | Аналитическая нагрузка | **средняя** | GROUP BY/ROLLUP/окна есть; MT-загрузка — слабое место |
 
 ## 8. Источники

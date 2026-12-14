@@ -142,6 +142,8 @@ pub fn is_scalar_fn(name: &str) -> bool {
             | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "QUARTER"
             | "HOUR" | "MINUTE" | "SECOND" | "DAYOFWEEK" | "DAYOFYEAR"
             | "WEEK" | "DAYNAME" | "MONTHNAME"
+            // v4.4 JSON functions (JSON columns are TEXT-backed).
+            | "JSON_EXTRACT" | "JSON_UNQUOTE"
     )
 }
 

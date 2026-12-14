@@ -294,7 +294,77 @@ pub(crate) fn eval_scalar_fn(name: &str, vals: &[Option<Value>]) -> Option<Value
                 MONTH_NAMES[(m as usize - 1).clamp(0, 11)].to_string(),
             ))
         }
+        // v4.4 JSON functions (JSON columns are TEXT-backed; the type is
+        // validated on write, these read). `->>` ≙ JSON_UNQUOTE(JSON_EXTRACT…).
+        "JSON_EXTRACT" => {
+            if any_null {
+                return Some(Value::Null);
+            }
+            let doc = txt(0)?;
+            let path = txt(1)?;
+            let parsed: serde_json::Value = serde_json::from_str(&doc).ok()?;
+            json_path_get(&parsed, &path).map(|v| json_fragment(v, false))
+        }
+        "JSON_UNQUOTE" => {
+            if any_null {
+                return Some(Value::Null);
+            }
+            let s = txt(0)?;
+            let parsed: serde_json::Value = serde_json::from_str(&s).ok()?;
+            match parsed {
+                serde_json::Value::String(inner) => Some(Value::Text(inner)),
+                other => Some(Value::Text(other.to_string())),
+            }
+        }
         _ => None, // is_scalar_fn gate keeps this unreachable
+    }
+}
+
+// ---------- v4.4 JSON path helpers ----------
+
+/// Evaluate a MySQL JSON path (`$.a.b[0].c`) against a parsed document:
+/// `$` is the root, `.key` an object member, `[n]` an array index.
+fn json_path_get(doc: &serde_json::Value, path: &str) -> Option<serde_json::Value> {
+    let path = path.trim();
+    let rest = path.strip_prefix('$')?;
+    let mut cur = doc.clone();
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'.' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                    i += 1;
+                }
+                let key = &rest[start..i];
+                cur = match cur {
+                    serde_json::Value::Object(map) => map.get(key).cloned()?,
+                    _ => return None,
+                };
+            }
+            b'[' => {
+                let close = rest[i..].find(']')? + i;
+                let idx: usize = rest[i + 1..close].trim().parse().ok()?;
+                cur = match cur {
+                    serde_json::Value::Array(arr) => arr.get(idx).cloned()?,
+                    _ => return None,
+                };
+                i = close + 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// Render a JSON fragment for the SQL surface: strings print bare when
+/// unquoted (`->>` semantics), everything else compact JSON text.
+fn json_fragment(v: serde_json::Value, unquote: bool) -> Value {
+    match v {
+        serde_json::Value::String(s) if unquote => Value::Text(s),
+        other => Value::Text(other.to_string()),
     }
 }
 

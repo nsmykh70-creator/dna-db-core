@@ -57,6 +57,13 @@ pub const ER_DATA_TOO_LONG: u16 = 1406;
 pub const ER_NO_REFERENCED_ROW_2: u16 = 1452;
 /// `Cannot delete or update a parent row: a foreign key constraint fails`.
 pub const ER_ROW_IS_REFERENCED_2: u16 = 1451;
+/// `Data truncated for column '…'` — ENUM/SET value outside the declared
+/// list (v4.4 CHECK/ENUM/SET support).
+pub const ER_WARN_DATA_TRUNCATED: u16 = 1265;
+/// `Check constraint '…' is violated` — v4.4 CHECK constraints on write.
+pub const ER_CHECK_CONSTRAINT_VIOLATED: u16 = 3819;
+/// `Invalid JSON text` — a JSON column received unparseable text (v4.4).
+pub const ER_INVALID_JSON_TEXT: u16 = 3141;
 
 /// Returns the canonical MySQL error name for a code (subset).
 pub fn name(code: u16) -> Option<&'static str> {
@@ -84,6 +91,9 @@ pub fn name(code: u16) -> Option<&'static str> {
         ER_DATA_TOO_LONG => "ER_DATA_TOO_LONG",
         ER_NO_REFERENCED_ROW_2 => "ER_NO_REFERENCED_ROW_2",
         ER_ROW_IS_REFERENCED_2 => "ER_ROW_IS_REFERENCED_2",
+        ER_WARN_DATA_TRUNCATED => "ER_WARN_DATA_TRUNCATED",
+        ER_CHECK_CONSTRAINT_VIOLATED => "ER_CHECK_CONSTRAINT_VIOLATED",
+        ER_INVALID_JSON_TEXT => "ER_INVALID_JSON_TEXT",
         _ => return None,
     };
     Some(s)
@@ -106,6 +116,8 @@ pub fn sqlstate(code: u16) -> &'static str {
         ER_LOCK_WAIT_TIMEOUT | ER_LOCK_NOWAIT => "HY000",
         // Data-length violations.
         ER_DATA_TOO_LONG => "22001",
+        ER_WARN_DATA_TRUNCATED => "01000",
+        ER_CHECK_CONSTRAINT_VIOLATED => "HY000",
         ER_TRUNCATED_WRONG_VALUE => "22007",
         ER_ACCESS_DENIED_ERROR => "28000",
         ER_NO_DB_ERROR => "3D000",

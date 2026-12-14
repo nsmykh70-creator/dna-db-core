@@ -13,7 +13,10 @@ use super::stmt::{
     TxAction, UpsertValue, WindowFrame, WindowFunc,
 };
 use crate::expr::{ArithOp, CastTy, CmpOp, Expr};
-use crate::relational::{ChromosomeTable, ColumnType, ForeignKeyConstraint, SecondaryIndexMeta, Value};
+use crate::relational::{
+    CheckConstraintMeta, ChromosomeTable, ColumnType, EnumSetMeta, ForeignKeyConstraint,
+    SecondaryIndexMeta, Value,
+};
 
 pub(super) struct SParser {
     toks: Vec<STok>,
@@ -35,6 +38,14 @@ pub(super) struct SParser {
 const MAX_PARSE_DEPTH: usize = 100;
 
 impl SParser {
+    /// v4.4: parse a standalone expression (CHECK constraints on the write
+    /// path re-parse the stored canonical text). `pub(super)` — the executor
+    /// (a sibling module) validates rows through this entry point.
+    pub(super) fn parse_standalone_expr(sql: &str) -> Result<crate::expr::Expr, String> {
+        let mut p = SParser::new(sql)?;
+        p.parse_expr()
+    }
+
     /// Tokenize `sql` and build a fresh top-level parser (the constructor
     /// every caller outside this module uses).
     pub(super) fn new(sql: &str) -> Result<Self, String> {
@@ -222,7 +233,7 @@ impl SParser {
             if self.kw("MODIFY") {
                 self.kw("COLUMN");
                 let column = self.ident()?;
-                let col_type = self.parse_column_type()?;
+                let (col_type, _enum_meta, _is_json) = self.parse_column_type()?;
                 let (col_default, _not_null) = self.parse_alter_column_tail(&col_type)?;
                 self.eat_semi();
                 return Ok(Stmt::ModifyColumn {
@@ -237,7 +248,7 @@ impl SParser {
                 self.kw("COLUMN");
                 let column = self.ident()?;
                 let new_name = self.ident()?;
-                let col_type = self.parse_column_type()?;
+                let (col_type, _enum_meta, _is_json) = self.parse_column_type()?;
                 let (col_default, _not_null) = self.parse_alter_column_tail(&col_type)?;
                 self.eat_semi();
                 return Ok(Stmt::ModifyColumn {
@@ -273,7 +284,7 @@ impl SParser {
             self.expect_kw("ADD")?;
             self.kw("COLUMN");
             let column = self.ident()?;
-            let col_type = self.parse_column_type()?;
+            let (col_type, _enum_meta, _is_json) = self.parse_column_type()?;
             // Trailing column flags — the DEFAULT literal
             // (or the NOT NULL zero-value) becomes the new column's
             // effective default, exactly like CREATE TABLE. Shared grammar
