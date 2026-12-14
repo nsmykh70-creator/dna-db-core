@@ -307,7 +307,8 @@ fn show_tables_and_version_and_explain() {
     assert!(
         ver.rows[0]["version"]
             .to_string()
-            .contains("DNA-DB v4.4"),
+            // Version-agnostic: survives release bumps (caught v4.4/v4.5 twice).
+            .contains("DNA-DB v4."),
         "version: {}",
         ver.rows[0]["version"]
     );
