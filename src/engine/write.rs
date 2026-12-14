@@ -7,17 +7,57 @@ use super::*;
 impl Engine {
     // ---------------- writes ----------------
 
+    /// v4.5 group commit: wait until `end` WAL bytes are durable. The first
+    /// caller with no round in flight becomes the round leader: it fsyncs the
+    /// WAL inode via `sync_fd` (lock-free for concurrent appends — fsync
+    /// covers the whole inode, so every batch flushed before the fsync call
+    /// is durable once the round completes). Followers wait on the condvar;
+    /// one left behind by a round starts the next one (chained rounds).
+    /// Strict mode only — Batched/Async keep their own sync policies.
+    fn wait_synced(&self, end: u64) -> Result<(), std::io::Error> {
+        if self.config.sync_mode != SyncMode::Strict || end == 0 {
+            return Ok(());
+        }
+        let mut st = self.commit_coord.lock();
+        loop {
+            if st.synced_end >= end {
+                return Ok(());
+            }
+            if st.syncing_target.is_none() {
+                // Become the round leader.
+                st.syncing_target = Some(end);
+                drop(st);
+                let sync_result = {
+                    let wal_guard = self.wal.read();
+                    wal_guard.sync_fd()
+                };
+                let mut st = self.commit_coord.lock();
+                st.syncing_target = None;
+                st.synced_end = st.synced_end.max(end);
+                self.commit_cv.notify_all();
+                return sync_result;
+            }
+            self.commit_cv.wait(&mut st);
+        }
+    }
+
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<(), std::io::Error> {
-        let _mutation_guard = self.mutation_gate.write();
+        let mutation_gate = self.mutation_gate.write();
         let t0 = std::time::Instant::now();
         if let Some(mirror) = &self.mirror {
             mirror.ensure_writable()?;
         }
         let stored = self.encrypt_value(key, value)?;
+        let mut wal_end = 0u64;
         let wal_mark = {
             let mut wal_guard = self.wal.write();
             let mark = wal_guard.logical_len()?;
-            wal_guard.append(WalOp::Put, key, Some(&stored))?;
+            if self.config.sync_mode == SyncMode::Strict {
+                // v4.5 group commit: defer the fsync to the coordinator.
+                wal_end = wal_guard.append_batch_deferred(&[(&WalOp::Put, key, Some(&stored))])?;
+            } else {
+                wal_guard.append(WalOp::Put, key, Some(&stored))?;
+            }
             self.maybe_rotate_wal(&mut wal_guard)?;
             (wal_guard.path().to_path_buf(), mark)
         };
@@ -47,6 +87,14 @@ impl Engine {
 
         self.stats
             .record_put(key.len() + value.len(), t0.elapsed().as_nanos() as u64);
+        // v4.5: the durability ack moves AFTER the mutation gate — concurrent
+        // writers share one pipelined fsync round instead of serializing
+        // behind it. The memtable already holds the data, so a reader may
+        // observe it before the fsync completes (that data was never
+        // acknowledged — InnoDB-visible-before-durable semantics); data that
+        // HAS been acknowledged cannot be lost.
+        drop(mutation_gate);
+        self.wait_synced(wal_end)?;
         Ok(())
     }
 
@@ -82,15 +130,22 @@ impl Engine {
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<(), std::io::Error> {
-        let _mutation_gate = self.mutation_gate.write();
+        let mutation_gate = self.mutation_gate.write();
         let t0 = std::time::Instant::now();
         if let Some(mirror) = &self.mirror {
             mirror.ensure_writable()?;
         }
+        let mut wal_end = 0u64;
         let wal_mark = {
             let mut wal_guard = self.wal.write();
             let mark = wal_guard.logical_len()?;
-            wal_guard.append(WalOp::Delete, key, None)?;
+            if self.config.sync_mode == SyncMode::Strict {
+                // v4.5 group commit: defer the fsync to the coordinator.
+                wal_end =
+                    wal_guard.append_batch_deferred(&[(&WalOp::Delete, key, None)])?;
+            } else {
+                wal_guard.append(WalOp::Delete, key, None)?;
+            }
             self.maybe_rotate_wal(&mut wal_guard)?;
             (wal_guard.path().to_path_buf(), mark)
         };
@@ -117,6 +172,9 @@ impl Engine {
         }
 
         self.stats.record_delete(t0.elapsed().as_nanos() as u64);
+        // v4.5: durability ack after the gate (see `put`).
+        drop(mutation_gate);
+        self.wait_synced(wal_end)?;
         Ok(())
     }
 
@@ -126,7 +184,7 @@ impl Engine {
         &self,
         ops: &[(WalOp, Vec<u8>, Option<Vec<u8>>)],
     ) -> Result<(), std::io::Error> {
-        let _mutation_gate = self.mutation_gate.write();
+        let mutation_gate = self.mutation_gate.write();
         if ops.is_empty() {
             return Ok(());
         }
@@ -152,10 +210,16 @@ impl Engine {
             .iter()
             .map(|(op, k, v)| (op, k.as_slice(), v.as_deref()))
             .collect();
+        let mut wal_end = 0u64;
         let wal_mark = {
             let mut wal_guard = self.wal.write();
             let mark = wal_guard.logical_len()?;
-            wal_guard.append_batch(&refs)?;
+            if self.config.sync_mode == SyncMode::Strict {
+                // v4.5 group commit: defer the fsync to the coordinator.
+                wal_end = wal_guard.append_batch_deferred(&refs)?;
+            } else {
+                wal_guard.append_batch(&refs)?;
+            }
             self.maybe_rotate_wal(&mut wal_guard)?;
             (wal_guard.path().to_path_buf(), mark)
         };
@@ -195,6 +259,9 @@ impl Engine {
             .map(|(_, k, v)| k.len() + v.as_ref().map(|v| v.len()).unwrap_or(0))
             .sum();
         self.stats.record_put(bytes, t0.elapsed().as_nanos() as u64);
+        // v4.5: durability ack after the gate (see `put`).
+        drop(mutation_gate);
+        self.wait_synced(wal_end)?;
         mirror_result.map(|_| ())
     }
 

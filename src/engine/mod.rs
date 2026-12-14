@@ -15,7 +15,7 @@
 //!
 //! Durability: SyncMode::Strict fsyncs every WAL frame BEFORE acknowledging.
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -107,8 +107,25 @@ pub struct Engine {
     next_segment_id: AtomicU64,
     wal_seq: AtomicU64,
     flush_lock: Mutex<()>,
+    /// v4.5 group commit coordinator (Strict mode only): writers append +
+    /// flush their WAL batch, then wait for a pipelined fsync round to cover
+    /// their end offset — concurrent writers share one fsync per round
+    /// instead of serializing behind it under the mutation gate.
+    commit_coord: Mutex<CoordState>,
+    commit_cv: Condvar,
     repair_hook: Option<Arc<EngineRepairHook>>,
     scrubber: Option<Scrubber>,
+}
+
+/// State of the v4.5 group-commit coordinator. Offsets are the monotonic
+/// `WalWriter::fd_offset` tokens (bytes ever written to the WAL).
+#[derive(Default)]
+struct CoordState {
+    /// End-offset target of the fsync round in flight (`Some` = syncing).
+    syncing_target: Option<u64>,
+    /// Highest offset known durable (a completed round fsynced the inode,
+    /// covering at least its target).
+    synced_end: u64,
 }
 
 impl Engine {

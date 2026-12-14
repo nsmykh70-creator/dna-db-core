@@ -264,6 +264,34 @@ impl SParser {
                             });
                             continue;
                         }
+                        // v4.5: column-level inline FK — the MySQL-native
+                        // form `pid INT REFERENCES t(id) [ON DELETE CASCADE]`.
+                        // Equivalent to the table-level FOREIGN KEY clause;
+                        // stored in the same schema.foreign_keys list.
+                        if self.kw("REFERENCES") {
+                            let target = self.ident()?;
+                            self.expect(STok::LParen)?;
+                            let target_col = self.ident()?;
+                            self.expect(STok::RParen)?;
+                            let on_delete_cascade = if self.kw("ON") {
+                                self.expect_kw("DELETE")?;
+                                if self.kw("CASCADE") {
+                                    true
+                                } else {
+                                    self.kw("RESTRICT");
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            fks.push(ForeignKeyConstraint {
+                                column: col.clone(),
+                                target_chromosome: target,
+                                target_locus_column: target_col,
+                                on_delete_cascade,
+                            });
+                            continue;
+                        }
                         // v4.4: column-level inline `CHECK (expr)` (MySQL 8
                         // SHOW CREATE emission) — kept in schema meta and
                         // evaluated on write.

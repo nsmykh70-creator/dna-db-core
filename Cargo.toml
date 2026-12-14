@@ -1,9 +1,10 @@
 [package]
 name = "dna-db-core"
-# v4.4.0 — row-constraint release: CHECK (column/table-level, CONSTRAINT
-# named), ENUM/SET allowed-value lists, BOOLEAN alias, TEXT-backed JSON
-# columns with write-time validation + JSON_EXTRACT/JSON_UNQUOTE.
-version = "4.4.0"
+# v4.5.0 — referential-integrity release: transitive ON DELETE CASCADE,
+# UPDATE-side FK checks (both sides), inline column-level REFERENCES;
+# native DnaQL UNION [ALL] + FULL [OUTER] JOIN (incl. SQL→DnaQL
+# translation); MySQL-style group commit for the Strict durability mode.
+version = "4.5.0"
 edition = "2021"
 authors = ["DNA-DB Engineering Team"]
 description = "High-performance LSM storage engine with 2-bit DNA packing, dual-strand hot-swap, DnaQL/SQL, TLS, Argon2id auth and encryption at rest"

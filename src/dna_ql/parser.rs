@@ -524,15 +524,23 @@ impl Parser {
                 }
                 stages.push(PipelineStage::Skip(n as usize));
             } else if matches!(self.peek(), Tok::Ident(s)
-                if matches!(s.to_ascii_uppercase().as_str(), "LEFT" | "INNER" | "JOIN"))
+                if matches!(s.to_ascii_uppercase().as_str(), "LEFT" | "INNER" | "JOIN" | "FULL"))
             {
                 // v4.3: JOIN / INNER JOIN / LEFT [OUTER] JOIN chr2
                 //   ON left_operand = right_operand [AND extra]*
-                let left_outer = self.kw("LEFT");
-                if left_outer {
+                // v4.5: FULL [OUTER] JOIN — LEFT semantics plus unmatched
+                // right rows NULL-extended (own fields only).
+                let full = self.kw("FULL");
+                if full {
                     self.kw("OUTER");
-                } else {
-                    self.kw("INNER");
+                }
+                let left_outer = full || self.kw("LEFT");
+                if !full {
+                    if left_outer {
+                        self.kw("OUTER");
+                    } else {
+                        self.kw("INNER");
+                    }
                 }
                 self.expect_kw("JOIN")?;
                 let chromosome = self.ident()?;
@@ -547,10 +555,17 @@ impl Parser {
                 stages.push(PipelineStage::Join(JoinStage {
                     chromosome,
                     left_outer,
+                    full,
                     on_left,
                     on_right,
                     on_extra,
                 }));
+            } else if self.kw("UNION") {
+                // v4.5: `|> UNION [ALL] chr2` — union with every row of the
+                // chromosome (named-rows semantics; plain UNION dedupes).
+                let all = self.kw("ALL");
+                let chromosome = self.ident()?;
+                stages.push(PipelineStage::Union { chromosome, all });
             } else if self.kw("GROUP") {
                 // v4.3: GROUP [BY] col, ... , AGG(expr) [AS a], ... [HAVING e]
                 // Group columns and aggregate calls share one comma list —

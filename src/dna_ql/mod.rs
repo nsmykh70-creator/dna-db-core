@@ -129,6 +129,14 @@ pub enum PipelineStage {
     Limit(usize),
     /// `|> SKIP n` — drop the first n rows (SQL OFFSET; v4.3).
     Skip(usize),
+    /// `|> UNION [ALL] chr2` — v4.5: append every row of `chr2` to the
+    /// stream. Named-rows semantics: each right-side row keeps its own
+    /// fields (heterogeneous column sets are fine, absent columns read as
+    /// NULL); plain UNION dedupes whole rows, UNION ALL keeps duplicates.
+    Union {
+        chromosome: String,
+        all: bool,
+    },
     /// `|> [LEFT] JOIN chr2 ON left_expr = right_expr [AND extra]*` —
     /// equi-join against a whole chromosome (v4.3). INNER drops unmatched
     /// left rows; LEFT NULL-extends them (the right side contributes no
@@ -166,6 +174,9 @@ pub struct JoinStage {
     pub chromosome: String,
     /// LEFT JOIN — keep unmatched left rows (NULL-extended).
     pub left_outer: bool,
+    /// FULL [OUTER] JOIN (v4.5) — LEFT semantics plus NULL-extended
+    /// unmatched right rows (they appear with their own fields only).
+    pub full: bool,
     /// Evaluated against the LEFT row.
     pub on_left: Expr,
     /// Evaluated against the RIGHT row.

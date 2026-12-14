@@ -102,8 +102,12 @@ impl SqlEngine {
             .get_schema(table)
             .ok_or_else(|| format!("table '{}' not registered (CREATE TABLE first)", table))?;
 
-        // FK validation
-        for row in &rows {
+        // FK validation. Intra-statement references count as present: a
+        // multi-row INSERT may reference rows of the same statement that are
+        // not written yet (self-referencing seed data: employees
+        // (1, NULL), (2, 1)). When the engine lookup misses, the statement's
+        // own earlier rows for the target column act as a shadow parent set.
+        for (i, row) in rows.iter().enumerate() {
             for fk in &schema.foreign_keys {
                 if let Some((_, v)) = row.iter().find(|(c, _)| c == &fk.column) {
                     if !v.is_null() {
@@ -114,10 +118,18 @@ impl SqlEngine {
                             .map_err(|e| e.to_string())?
                             .is_some();
                         if !exists {
-                            return Err(format!(
-                                "FK violation: {}={} not found in '{}'",
-                                fk.column, v, fk.target_chromosome
-                            ));
+                            let in_stmt = rows[..i].iter().any(|earlier| {
+                                earlier.iter().any(|(c, val)| {
+                                    c == &fk.target_locus_column
+                                        && val.compare(v) == std::cmp::Ordering::Equal
+                                })
+                            });
+                            if !in_stmt {
+                                return Err(format!(
+                                    "FK violation: {}={} not found in '{}'",
+                                    fk.column, v, fk.target_chromosome
+                                ));
+                            }
                         }
                     }
                 }
@@ -610,6 +622,104 @@ impl SqlEngine {
             Self::validate_row_constraints(&schema, new_row)?;
         }
 
+        // v4.5: FK checks on UPDATE (MySQL errno 1451/1452 semantics).
+        // Child side: a changed FK value must exist in the parent (NULL
+        // passes). Parent side: changing a referenced value that children
+        // point at is RESTRICT (the grammar has no ON UPDATE CASCADE).
+        {
+            let referencing: Vec<(String, ForeignKeyConstraint)> = {
+                let schemas = self.schemas.read();
+                schemas
+                    .iter()
+                    .flat_map(|(tname, t)| {
+                        t.foreign_keys
+                            .iter()
+                            .filter(|fk| fk.target_chromosome == table)
+                            .map(move |fk| (tname.clone(), fk.clone()))
+                    })
+                    .collect()
+            };
+            let mut parent_cache: BTreeMap<String, Vec<BTreeMap<String, Value>>> =
+                BTreeMap::new();
+            let mut child_cache: BTreeMap<String, Vec<BTreeMap<String, Value>>> =
+                BTreeMap::new();
+            for (_, old_row, _, new_row) in &changes {
+                // Child side: this table's own outgoing FKs.
+                for fk in &schema.foreign_keys {
+                    let changed = match (
+                        old_row.get(&fk.column),
+                        new_row.get(&fk.column),
+                    ) {
+                        (Some(a), Some(b)) => a.compare(b) != std::cmp::Ordering::Equal,
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if !changed {
+                        continue;
+                    }
+                    if let Some(v) = new_row.get(&fk.column).filter(|x| !x.is_null()) {
+                        let parent_rows = match parent_cache.get(&fk.target_chromosome) {
+                            Some(rows) => rows.clone(),
+                            None => {
+                                let rows = self.read_table_rows(&fk.target_chromosome)?;
+                                parent_cache
+                                    .insert(fk.target_chromosome.clone(), rows.clone());
+                                rows
+                            }
+                        };
+                        let ok = parent_rows.iter().any(|p| {
+                            p.get(&fk.target_locus_column)
+                                .map(|pv| pv.compare(v) == std::cmp::Ordering::Equal)
+                                .unwrap_or(false)
+                        });
+                        if !ok {
+                            return Err(format!(
+                                "FK violation: {}={} not found in '{}'",
+                                fk.column, v, fk.target_chromosome
+                            ));
+                        }
+                    }
+                }
+                // Parent side: children referencing a changed target value.
+                for (child_table, fk) in &referencing {
+                    let changed = match (
+                        old_row.get(&fk.target_locus_column),
+                        new_row.get(&fk.target_locus_column),
+                    ) {
+                        (Some(a), Some(b)) => a.compare(b) != std::cmp::Ordering::Equal,
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if !changed {
+                        continue;
+                    }
+                    if let Some(old_v) =
+                        old_row.get(&fk.target_locus_column).filter(|x| !x.is_null())
+                    {
+                        let child_rows = match child_cache.get(child_table) {
+                            Some(rows) => rows.clone(),
+                            None => {
+                                let rows = self.read_table_rows(child_table)?;
+                                child_cache.insert(child_table.clone(), rows.clone());
+                                rows
+                            }
+                        };
+                        let referenced = child_rows.iter().any(|c| {
+                            c.get(&fk.column)
+                                .map(|cv| cv.compare(old_v) == std::cmp::Ordering::Equal)
+                                .unwrap_or(false)
+                        });
+                        if referenced {
+                            return Err(format!(
+                                "RESTRICT violation: {} row {} is referenced by {}",
+                                table, old_v, child_table
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         let mut new_keys = std::collections::HashSet::new();
         for (old_key, _, new_key, new_row) in &changes {
             if !new_keys.insert(new_key.clone()) {
@@ -829,35 +939,75 @@ impl SqlEngine {
             selected.push((key, pk, row));
         }
 
-        let selected_keys: std::collections::HashSet<String> =
-            selected.iter().map(|(key, _, _)| key.clone()).collect();
+        // v4.5: transitive CASCADE. `deletions` doubles as the visited set:
+        // every row scheduled for deletion is processed exactly once, so FK
+        // cycles (A → B → A) terminate, and each referencing table's rows
+        // are read once and reused across the whole worklist.
         let mut deletions: BTreeMap<String, (String, BTreeMap<String, Value>)> = BTreeMap::new();
+        let mut pending: Vec<(String, ChromosomeTable, BTreeMap<String, Value>)> = Vec::new();
         for (key, _, row) in &selected {
             deletions.insert(key.clone(), (table.to_string(), row.clone()));
+            pending.push((table.to_string(), schema.clone(), row.clone()));
         }
-        for (_, parent_pk, _) in &selected {
-            for (child_table, fk) in &referencing {
+        let mut child_rows_cache: BTreeMap<String, Vec<BTreeMap<String, Value>>> = BTreeMap::new();
+        while let Some((del_table, del_schema, del_row)) = pending.pop() {
+            let parent_pk = match Self::pk_of(&del_schema, &del_row) {
+                Ok(pk) => pk,
+                Err(_) => continue,
+            };
+            let child_refs: Vec<(String, ForeignKeyConstraint)> = {
+                let schemas = self.schemas.read();
+                schemas
+                    .iter()
+                    .flat_map(|(tname, t)| {
+                        t.foreign_keys
+                            .iter()
+                            .filter(|fk| fk.target_chromosome == del_table)
+                            .map(move |fk| (tname.clone(), fk.clone()))
+                    })
+                    .collect()
+            };
+            for (child_table, fk) in child_refs {
                 let child_schema = self
-                    .get_schema(child_table)
+                    .get_schema(&child_table)
                     .ok_or_else(|| format!("referencing table '{}' has no schema", child_table))?;
-                let child_rows = self.read_table_rows(child_table)?;
+                let child_rows = match child_rows_cache.get(&child_table) {
+                    Some(rows) => rows.clone(),
+                    None => {
+                        let rows = self.read_table_rows(&child_table)?;
+                        child_rows_cache.insert(child_table.clone(), rows.clone());
+                        rows
+                    }
+                };
                 for child in child_rows {
-                    if child
+                    if !child
                         .get(&fk.column)
-                        .map(|value| value.compare(parent_pk) == std::cmp::Ordering::Equal)
+                        .map(|value| value.compare(&parent_pk) == std::cmp::Ordering::Equal)
                         .unwrap_or(false)
                     {
-                        let child_pk = Self::pk_of(&child_schema, &child)?;
-                        let child_key = Self::row_key_from_row(child_table, &child_schema, &child)?;
-                        if !fk.on_delete_cascade && !selected_keys.contains(&child_key) {
+                        continue;
+                    }
+                    let child_key =
+                        Self::row_key_from_row(&child_table, &child_schema, &child)?;
+                    if !fk.on_delete_cascade {
+                        // RESTRICT / NO ACTION: an existing referencing row
+                        // blocks the delete unless it is itself scheduled
+                        // for deletion (multi-parent cascade or the same
+                        // statement's selection).
+                        if !deletions.contains_key(&child_key) {
                             return Err(format!(
                                 "RESTRICT violation: {} row {} is referenced by {}",
-                                table, parent_pk, child_table
+                                del_table, parent_pk, child_table
                             ));
                         }
-                        if fk.on_delete_cascade {
-                            deletions.insert(child_key, (child_table.clone(), child));
-                        }
+                        continue;
+                    }
+                    if deletions
+                        .insert(child_key.clone(), (child_table.clone(), child.clone()))
+                        .is_none()
+                    {
+                        // Newly scheduled: cascade through this child row too.
+                        pending.push((child_table.clone(), child_schema.clone(), child));
                     }
                 }
             }

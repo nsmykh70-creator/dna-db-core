@@ -389,6 +389,9 @@ impl SqlEngine {
         schema
             .check_constraints
             .retain(|chk| !mentions_column(&chk.expr_sql, column));
+        // v4.5: sweep FKs declared on the dropped column (an orphaned FK
+        // would reference a column that no longer exists).
+        schema.foreign_keys.retain(|fk| fk.column != column);
         if schema.auto_increment_column.as_deref() == Some(column) {
             schema.auto_increment_column = None;
         }
@@ -474,6 +477,11 @@ impl SqlEngine {
             }
             if let Some(pos) = schema.json_columns.iter().position(|c| c == column) {
                 schema.json_columns[pos] = renamed.to_string();
+            }
+            for fk in schema.foreign_keys.iter_mut() {
+                if fk.column == column {
+                    fk.column = renamed.to_string();
+                }
             }
         }
         // Type/default metadata.

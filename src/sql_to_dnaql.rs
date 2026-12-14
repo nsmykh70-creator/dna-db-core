@@ -12,8 +12,10 @@
 //!   keys emitted least-significant-first so the stable final sort matches
 //!   SQL's multi-key order; computed keys become `SORT <expr>`), `OFFSET`
 //!   (`|> SKIP n`) and `LIMIT`. Scalar subqueries, window functions and
-//!   RIGHT/FULL joins remain SQL-only and are rejected with a message
-//!   naming the construct (RIGHT/FULL: swap the sides into LEFT JOIN).
+//! * v4.5: FULL JOIN translates to the native DnaQL `|> FULL JOIN` stage
+//!   (unmatched right rows appear with their own fields only); RIGHT joins
+//!   remain rejected with a message naming the construct (swap the sides
+//!   into LEFT JOIN).
 //! * `INSERT` — every row becomes `table:<pk> += { ... }` inside one atomic
 //!   `TX { ... }` block (DnaQL addresses rows by integer locus). UPSERT
 //!   tails (`ON CONFLICT`, `ON DUPLICATE KEY UPDATE`, `INSERT IGNORE`) have
@@ -65,16 +67,14 @@ pub(crate) fn transpile(
             offset,
         } => {
             for j in joins {
-                if matches!(j.join_type, JoinType::Right | JoinType::Full) {
+                // v4.5: FULL JOIN translates to the native DnaQL
+                // `|> FULL JOIN` stage; RIGHT stays rejected (the DnaQL
+                // engine has no RIGHT form — swap the sides manually).
+                if matches!(j.join_type, JoinType::Right) {
                     return Err(format!(
-                        "SQL→DnaQL: {} JOIN over '{}' is not expressible in DnaQL; rewrite it \
+                        "SQL→DnaQL: RIGHT JOIN over '{}' is not expressible in DnaQL; rewrite it \
                          as LEFT JOIN with the sides swapped (the SQL engine executes it \
                          exactly that way)",
-                        if matches!(j.join_type, JoinType::Full) {
-                            "FULL"
-                        } else {
-                            "RIGHT"
-                        },
                         j.table
                     ));
                 }
@@ -117,6 +117,9 @@ pub(crate) fn transpile(
                     "|> {}JOIN {} ON {} = {}",
                     if matches!(j.join_type, JoinType::Left) {
                         "LEFT "
+                    } else if matches!(j.join_type, JoinType::Full) {
+                        // v4.5: native FULL [OUTER] JOIN stage.
+                        "FULL "
                     } else {
                         ""
                     },
@@ -1457,6 +1460,45 @@ mod tests {
             assert_eq!(w.get("username"), g.fields.get("username"), "{:?}", g.fields);
             assert_eq!(w.get("total_usd"), g.fields.get("total_usd"), "{:?}", g.fields);
         }
+
+        // --- FULL JOIN → native `|> FULL JOIN` (v4.5) ---
+        // Unmatched left rows (user 3 has no orders) keep their fields with
+        // NULL on the right side, in both engines.
+        let want = a
+            .execute(
+                "SELECT u.username, o.total_usd FROM chr_users u \
+                 FULL JOIN chr_orders o ON u.user_id = o.user_id ORDER BY u.username",
+            )
+            .unwrap();
+        let got = dnaql
+            .execute(
+                &b.sql_to_dnaql(
+                    "SELECT u.username, o.total_usd FROM chr_users u \
+                     FULL JOIN chr_orders o ON u.user_id = o.user_id ORDER BY u.username",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(want.rows.len(), got.rows.len(), "full join row count diverged");
+        let norm = |v: Option<&crate::relational::Value>| -> String {
+            match v {
+                None | Some(crate::relational::Value::Null) => "NULL".to_string(),
+                Some(other) => other.to_string(),
+            }
+        };
+        let mut want_pairs: Vec<(String, String)> = want
+            .rows
+            .iter()
+            .map(|r| (norm(r.get("username")), norm(r.get("total_usd"))))
+            .collect();
+        want_pairs.sort();
+        let mut got_pairs: Vec<(String, String)> = got
+            .rows
+            .iter()
+            .map(|r| (norm(r.fields.get("username")), norm(r.fields.get("total_usd"))))
+            .collect();
+        got_pairs.sort();
+        assert_eq!(want_pairs, got_pairs, "full join rows diverged: {:?}", got_pairs);
 
         // --- GROUP BY + HAVING + aggregate ORDER BY ---
         let want = a

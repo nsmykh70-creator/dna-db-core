@@ -573,7 +573,9 @@ impl DnaQlEngine {
                     // `chr2.field`.
                     plan.push(format!(
                         "{}Join({}.{} = rhs){}",
-                        if join.left_outer { "Left" } else { "Inner" },
+                        if join.full {
+                            "Full"
+                        } else if join.left_outer { "Left" } else { "Inner" },
                         join.chromosome,
                         join.on_left.describe(),
                         if join.on_extra.is_empty() {
@@ -598,12 +600,31 @@ impl DnaQlEngine {
                         })?;
                         right_rows.push(fields.into_iter().collect());
                     }
+                    // v4.5: the ON-right operand may use the qualified form
+                    // (`chr_b.id`); evaluate it against a view that carries
+                    // every field both bare and chromosome-qualified — bare
+                    // expressions keep working, qualified ones resolve too.
+                    let qualified_right: Vec<BTreeMap<String, Value>> = right_rows
+                        .iter()
+                        .map(|r| {
+                            let mut view = r.clone();
+                            for (k, v) in r.iter() {
+                                view.entry(format!("{}.{}", join.chromosome, k))
+                                    .or_insert_with(|| v.clone());
+                            }
+                            view
+                        })
+                        .collect();
                     let mut joined: Vec<DnaQlRow> = Vec::new();
+                    // v4.5: FULL [OUTER] JOIN — track which right rows matched
+                    // any left row; the unmatched ones are appended after the
+                    // loop with their own fields only.
+                    let mut right_matched = vec![false; right_rows.len()];
                     for row in rows.drain(..) {
                         let mut matched = false;
-                        for r in &right_rows {
+                        for (j, r) in right_rows.iter().enumerate() {
                             let lv = join.on_left.eval(&row.fields);
-                            let rv = join.on_right.eval(r);
+                            let rv = join.on_right.eval(&qualified_right[j]);
                             let eq = match (&lv, &rv) {
                                 (Some(l), Some(r)) => l.compare(r) == std::cmp::Ordering::Equal,
                                 _ => false, // NULL never matches (SQL semantics)
@@ -636,6 +657,7 @@ impl DnaQlEngine {
                                 .all(|e| e.eval_bool(&merged))
                             {
                                 matched = true;
+                                right_matched[j] = true;
                                 joined.push(DnaQlRow { fields: merged });
                             }
                         }
@@ -647,7 +669,55 @@ impl DnaQlEngine {
                             });
                         }
                     }
+                    if join.full {
+                        for (j, r) in right_rows.iter().enumerate() {
+                            if !right_matched[j] {
+                                joined.push(DnaQlRow { fields: r.clone() });
+                            }
+                        }
+                    }
                     rows = joined;
+                }
+                PipelineStage::Union {
+                    chromosome,
+                    all,
+                } => {
+                    // v4.5: `|> UNION [ALL] chr2` — append every row of the
+                    // chromosome to the stream. Each right-side row keeps its
+                    // own fields (named-rows semantics, heterogeneous column
+                    // sets are fine); plain UNION dedupes whole rows across
+                    // BOTH sides (the seen set is seeded from the current
+                    // stream), UNION ALL keeps duplicates.
+                    plan.push(format!(
+                        "Union({}{})",
+                        chromosome,
+                        if *all { " ALL" } else { "" }
+                    ));
+                    let prefix = format!("{}:", chromosome);
+                    let raw = self
+                        .engine
+                        .scan_prefix(prefix.as_bytes())
+                        .map_err(|e| format!("DnaQL storage error: {}", e))?;
+                    let mut seen: std::collections::HashSet<String> = rows
+                        .iter()
+                        .map(|r| union_row_key(&r.fields))
+                        .collect();
+                    let mut appended: Vec<DnaQlRow> = Vec::new();
+                    for (key, payload) in raw {
+                        let fields = RowCodec::decode(&payload).map_err(|e| {
+                            format!(
+                                "DnaQL: union row {} unreadable: {}",
+                                String::from_utf8_lossy(&key),
+                                e
+                            )
+                        })?;
+                        let fields: BTreeMap<String, Value> = fields.into_iter().collect();
+                        if !*all && !seen.insert(union_row_key(&fields)) {
+                            continue;
+                        }
+                        appended.push(DnaQlRow { fields });
+                    }
+                    rows.extend(appended);
                 }
                 PipelineStage::Group(group) => {
                     // v4.3: grouping + aggregates. One output row per group;
@@ -1120,4 +1190,18 @@ fn ast_summary(ast: &DnaQlAst) -> String {
             format!("DdlPassthrough {{ sql: '{}' }}", sql)
         }
     }
+}
+
+/// Canonical dedup key of a row for `|> UNION` (without ALL): the sorted
+/// `name=value` pairs joined by a separator that cannot appear in values.
+fn union_row_key(fields: &BTreeMap<String, Value>) -> String {
+    // The `locus` column is engine provenance (source chromosome:key), not
+    // user data — excluding it lets UNION dedupe a row that exists on both
+    // sides (locus differs by construction).
+    fields
+        .iter()
+        .filter(|(k, _)| k.as_str() != "locus")
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect::<Vec<_>>()
+        .join("\u{1}")
 }

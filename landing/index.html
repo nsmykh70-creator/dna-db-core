@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DNA-DB Enterprise v4.4.0 — ДНК-СУБД с MySQL/PostgreSQL-совместимостью</title>
-<meta name="description" content="DNA-DB Enterprise v4.4.0 — СУБД на Rust с хранением в двойной спирали ДНК: MySQL-wire и PostgreSQL-wire нативно, online ALTER TABLE, оконные функции, CHECK/ENUM/SET/JSON, веб-панель, Prometheus/Grafana, Docker. Пошаговый запуск и миграция WordPress за 3 шага.">
+<title>DNA-DB Enterprise v4.5.0 — ДНК-СУБД с MySQL/PostgreSQL-совместимостью</title>
+<meta name="description" content="DNA-DB Enterprise v4.5.0 — СУБД на Rust с хранением в двойной спирали ДНК: MySQL-wire и PostgreSQL-wire нативно, online ALTER TABLE, оконные функции, CHECK/ENUM/SET/JSON, веб-панель, Prometheus/Grafana, Docker. Пошаговый запуск и миграция WordPress за 3 шага.">
 <style>
 :root{
   color-scheme:light;
@@ -211,13 +211,13 @@ footer a{color:var(--accent)}
 
 <header class="hero">
   <div class="wrap">
-    <span class="badge">v4.4.0 · main · 2026-12</span>
+    <span class="badge">v4.5.0 · main · 2026-12</span>
     <div class="lang on" data-lang="ru">
       <h1>СУБД на принципе ДНК:<br>двойная спираль, MySQL и PostgreSQL — из коробки</h1>
       <p class="lead">DNA-DB Enterprise — движок на Rust: данные в двухнитевых спиралях с самовосстановлением, нативные протоколы MySQL 4.1 (mysqli, PDO, wp-cli, mysqldump) и PostgreSQL wire v3 (psql, DBeaver, psycopg2), online-ALTER, оконные функции, веб-панель и мониторинг. WordPress переезжает за 3 шага — без единой строки кода.</p>
       <div class="cta">
         <a class="btn primary" href="#start">Запуск за 5 шагов</a>
-        <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/CHANGELOG.md">Changelog v4.4.0</a>
+        <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/CHANGELOG.md">Changelog v4.5.0</a>
       </div>
     </div>
     <div class="lang" data-lang="en">
@@ -225,7 +225,7 @@ footer a{color:var(--accent)}
       <p class="lead">DNA-DB Enterprise is a Rust engine: data lives in self-healing double-strand spirals, and the server natively speaks MySQL 4.1 (mysqli, PDO, wp-cli, mysqldump) and PostgreSQL wire v3 (psql, DBeaver, psycopg2). Online ALTER, window functions, a web panel and monitoring are included. WordPress migrates in 3 steps — zero code changes.</p>
       <div class="cta">
         <a class="btn primary" href="#start">Up and running in 5 steps</a>
-        <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/CHANGELOG.md">Changelog v4.4.0</a>
+        <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/CHANGELOG.md">Changelog v4.5.0</a>
       </div>
     </div>
     <div class="lang" data-lang="uk">
@@ -233,13 +233,13 @@ footer a{color:var(--accent)}
       <p class="lead">DNA-DB Enterprise — рушій на Rust: дані у двониткових спіралях із самовідновленням, нативні протоколи MySQL 4.1 (mysqli, PDO, wp-cli, mysqldump) і PostgreSQL wire v3 (psql, DBeaver, psycopg2), online-ALTER, віконні функції, веб-панель і моніторинг. WordPress переїжджає за 3 кроки — без жодного рядка коду.</p>
       <div class="cta">
         <a class="btn primary" href="#start">Запуск за 5 кроків</a>
-        <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/CHANGELOG.md">Changelog v4.4.0</a>
+        <a class="btn ghost" href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/CHANGELOG.md">Changelog v4.5.0</a>
       </div>
     </div>
     <div class="stats">
       <div class="stat"><b>34 261 ops/s</b><span>point reads (avg 0.029 ms) · 1,8× к MySQL 8.0 · 1,4× к PostgreSQL 16*</span></div>
       <div class="stat"><b>2 протокола</b><span>MySQL-wire :3306 · PostgreSQL-wire :5432</span></div>
-      <div class="stat"><b>383 теста</b><span>cargo test --features cms · CI зелёный · v4.4.0: CHECK/ENUM/SET/JSON</span></div>
+      <div class="stat"><b>396 тестов</b><span>cargo test --features cms · CI зелёный · v4.5.0: FK-CASCADE/DnaQL-UNION/group commit</span></div>
       <div class="stat"><b>6 CMS E2E</b><span>WordPress · WooCommerce · Drupal · Joomla · MediaWiki · OpenCart</span></div>
     </div>
     <p class="small muted" style="margin-top:.6em">* docs/bench_compare_results_linux.json · прогон 2026-11-09, ubuntu-latest (native apt-сервисы): DNA-DB v4.2.0 · MySQL 8.0.46 · PostgreSQL 16.15, durability по умолчанию</p>
@@ -597,12 +597,12 @@ EMIT locus, mismatches, name;</code></pre>
   <div class="wrap">
     <div class="cols">
       <div>
-        <b>DNA-DB Enterprise v4.4.0</b>
+        <b>DNA-DB Enterprise v4.5.0</b>
         <div class="small">© 2026 · AGPL-3.0 / Apache-2.0</div>
       </div>
       <div class="small">
         <a href="https://github.com/nsmykh70-creator/dna-db-core">GitHub</a> ·
-        <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/CHANGELOG.md">Changelog v4.4.0</a> ·
+        <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/CHANGELOG.md">Changelog v4.5.0</a> ·
         <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/SQL_MANUAL_RU.md">SQL_MANUAL</a> ·
         <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DNAQL_MANUAL_RU.md">DNAQL_MANUAL</a> ·
         <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/CMS_EDITION_RU.md">CMS_EDITION</a> ·
@@ -617,9 +617,9 @@ EMIT locus, mismatches, name;</code></pre>
 (function(){
   'use strict';
   var TITLES={
-    ru:'DNA-DB Enterprise v4.4.0 — ДНК-СУБД с MySQL/PostgreSQL-совместимостью',
-    en:'DNA-DB Enterprise v4.4.0 — DNA-principle DBMS with MySQL/PostgreSQL compatibility',
-    uk:'DNA-DB Enterprise v4.4.0 — ДНК-СУБД із MySQL/PostgreSQL-сумісністю'
+    ru:'DNA-DB Enterprise v4.5.0 — ДНК-СУБД с MySQL/PostgreSQL-совместимостью',
+    en:'DNA-DB Enterprise v4.5.0 — DNA-principle DBMS with MySQL/PostgreSQL compatibility',
+    uk:'DNA-DB Enterprise v4.5.0 — ДНК-СУБД із MySQL/PostgreSQL-сумісністю'
   };
   var NAVI18N={
     ru:{nav_features:'Возможности',nav_start:'Запуск',nav_migration:'Миграция',nav_bench:'Бенчмарки'},

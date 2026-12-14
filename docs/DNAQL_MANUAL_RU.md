@@ -156,6 +156,28 @@ SHOW CHROMOSOMES LIKE 'chr_%';
 CREATE INDEX idx_orders_user ON chr_orders (user_id);
 ```
 
+### Стадии UNION и FULL JOIN (v4.5)
+
+`|> UNION [ALL] chr2` добавляет к потоку все строки другой хромосомы.
+Семантика именованных строк: правая строка сохраняет свои поля (наборы
+колонок могут различаться, отсутствующие колонки читаются как NULL);
+без `ALL` дубликаты строк убираются по обеим сторонам, с `ALL` — остаются.
+
+`|> FULL [OUTER] JOIN chr2 ON l = r [AND extra]*` — полная симметрия LEFT
+JOIN: unmatched-строки правой стороны тоже попадают в результат (только
+со своими полями, ссылки на левую сторону читаются как NULL). ON-выражение
+правой стороны допускает и «голую» колонку, и квалифицированную
+(`chr2.id`). SQL-транслятор переводит `FULL JOIN` в эту стадию
+(RIGHT JOIN остаётся SQL-only — разверните стороны в LEFT JOIN).
+
+```dnaql
+FROM chr_a |> UNION ALL chr_archive |> EMIT id, a_val;
+FROM chr_a |> UNION chr_b |> EMIT id;
+FROM chr_users
+|> FULL JOIN chr_orders ON user_id = chr_orders.user_id
+|> EMIT username, chr_orders.total_usd;
+```
+
 Хвостовые токены после завершённого запроса — ошибка (обрезка
 `EMIT a, b * 10` до `EMIT a, b` больше невозможна).
 

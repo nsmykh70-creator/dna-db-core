@@ -581,5 +581,154 @@ mod security_regression_tests {
             Value::Int(3)
         );
     }
+
+}
+
+#[cfg(test)]
+mod union_full_join_tests {
+    use super::*;
+    use crate::engine::{Engine, EngineConfig};
+
+    fn setup_ql() -> (Arc<Engine>, DnaQlEngine) {
+        let dir_path = std::env::temp_dir().join(format!(
+            "dna_ql_union_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let engine = Engine::open(EngineConfig {
+            dir_path,
+            memtable_capacity: 4 * 1024 * 1024,
+            sync_mode: crate::wal::SyncMode::Strict,
+            mirror_disk_path: None,
+            ..Default::default()
+        })
+        .unwrap();
+        let sql = Arc::new(SqlEngine::new(engine.clone()));
+        let ql = DnaQlEngine::new(engine.clone(), sql);
+        (engine, ql)
+    }
+
+    /// Seed chr_a {id, a_val} {id, a_val} and chr_b {id, b_val} via raw storage puts.
+    fn seed_union_tables(e: &Arc<Engine>) {
+        for (id, a_val) in [(1, "l1"), (2, "l2")] {
+            let payload = RowCodec::encode(&[
+                ("id".to_string(), Value::Int(id)),
+                ("a_val".to_string(), Value::Text(a_val.to_string())),
+            ]);
+            e.put(format!("chr_a:{}", id).as_bytes(), &payload).unwrap();
+        }
+        for (id, b_val) in [(2, "r2"), (3, "r3")] {
+            let payload = RowCodec::encode(&[
+                ("id".to_string(), Value::Int(id)),
+                ("b_val".to_string(), Value::Text(b_val.to_string())),
+            ]);
+            e.put(format!("chr_b:{}", id).as_bytes(), &payload).unwrap();
+        }
+    }
+
+    #[test]
+    fn union_all_appends_right_rows() {
+        let (e, ql) = setup_ql();
+        seed_union_tables(&e);
+        let res = ql
+            .execute("FROM chr_a |> UNION ALL chr_b")
+            .unwrap();
+        assert_eq!(
+            res.rows.len(),
+            4,
+            "2 left + 2 right (UNION ALL keeps duplicates): {:?}",
+            res.rows
+        );
+        assert!(res.engine_note.contains("Union(chr_b ALL)"));
+        // Heterogeneous column sets survive: the right rows keep b_val.
+        let right_ids: Vec<i64> = res
+            .rows
+            .iter()
+            .filter(|r| r.fields.get("b_val").is_some())
+            .filter_map(|r| match r.fields.get("id") {
+                Some(Value::Int(i)) => Some(i.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(right_ids, vec![2, 3], "right rows appended as-is");
+    }
+
+    #[test]
+    fn union_dedupes_across_both_sides() {
+        let (e, ql) = setup_ql();
+        seed_union_tables(&e);
+        // id=2 exists on both sides with the same column set {id, a_val}?
+        // chr_b's row has b_val — for a true duplicate, seed a second engine
+        // table pair with identical field sets.
+        for id in [7] {
+            let payload = RowCodec::encode(&[("id".to_string(), Value::Int(id))]);
+            e.put(format!("chr_a:{}", id).as_bytes(), &payload).unwrap();
+            e.put(format!("chr_b:{}", id).as_bytes(), &payload).unwrap();
+        }
+        let res = ql.execute("FROM chr_a |> UNION chr_b |> EMIT id").unwrap();
+        let ids: Vec<i64> = res
+            .rows
+            .iter()
+            .filter_map(|r| match r.fields.get("id") {
+                Some(Value::Int(i)) => Some(i.clone()),
+                _ => None,
+            })
+            .collect();
+        // Left [1(a_val), 2(a_val), 7(id)] + right [2(b_val), 3(b_val), 7(id)]:
+        // the {id} row exists on BOTH sides (locus differs) — deduped once;
+        // id=2 rows differ by column set (a_val vs b_val) — both survive.
+        assert_eq!(ids, vec![1, 2, 7, 2, 3], "deduped: {:?}", ids);
+    }
+
+    #[test]
+    fn full_join_keeps_unmatched_on_both_sides() {
+        let (e, ql) = setup_ql();
+        seed_union_tables(&e);
+        let res = ql
+            .execute("FROM chr_a |> FULL JOIN chr_b ON id = chr_b.id")
+            .unwrap();
+        assert!(res.engine_note.contains("FullJoin"), "{}", res.engine_note);
+        assert_eq!(res.rows.len(), 3, "matched + left-only + right-only");
+        // Left-only: id=1 keeps a_val, no b_val anywhere in the row.
+        let left_only = res
+            .rows
+            .iter()
+            .find(|r| r.fields.get("a_val").is_some() && r.fields.get("b_val").is_none())
+            .expect("left-only row");
+        assert_eq!(left_only.fields.get("id"), Some(&Value::Int(1)));
+        // Matched: id=2 merges a_val with chr_b.b_val.
+        let matched = res
+            .rows
+            .iter()
+            .find(|r| r.fields.get("a_val").is_some() && r.fields.get("b_val").is_some())
+            .expect("matched row");
+        assert_eq!(matched.fields.get("chr_b.id"), Some(&Value::Int(2)));
+        // Right-only: id=3 appears with its own fields only.
+        let right_only = res
+            .rows
+            .iter()
+            .find(|r| r.fields.get("b_val").is_some() && r.fields.get("a_val").is_none())
+            .expect("right-only row");
+        assert_eq!(right_only.fields.get("id"), Some(&Value::Int(3)));
+    }
+
+    #[test]
+    fn left_join_keeps_inner_semantics_without_full() {
+        // Regression guard: the FULL flag must not leak into plain LEFT/INNER.
+        let (e, ql) = setup_ql();
+        seed_union_tables(&e);
+        let left = ql
+            .execute("FROM chr_a |> LEFT JOIN chr_b ON id = chr_b.id")
+            .unwrap();
+        assert_eq!(left.rows.len(), 2, "LEFT: 2 left rows, 1 NULL-extended");
+        assert!(left.engine_note.contains("LeftJoin"));
+        let inner = ql
+            .execute("FROM chr_a |> JOIN chr_b ON id = chr_b.id")
+            .unwrap();
+        assert_eq!(inner.rows.len(), 1, "INNER: only the matched row");
+        assert!(inner.engine_note.contains("InnerJoin"));
+    }
 }
 

@@ -73,6 +73,13 @@ pub struct WalWriter {
     path: PathBuf,
     sync_mode: SyncMode,
     pending_bytes: usize,
+    /// v4.5 group commit: monotonic counter of bytes ever written to the WAL
+    /// (across rotations — rotation is a durability boundary: the engine
+    /// fsyncs the closing segment). Tokens handed out by
+    /// `append_batch_deferred` are compared against coordinator rounds in
+    /// `Engine::wait_synced`; a token only ever needs to be < ∞ relative to
+    /// rounds that started after its bytes reached the fd.
+    fd_offset: u64,
 }
 
 impl WalWriter {
@@ -83,6 +90,7 @@ impl WalWriter {
             .append(true)
             .read(true)
             .open(&path)?;
+        let fd_offset = file.metadata()?.len();
         let writer = BufWriter::new(file.try_clone()?);
         Ok(Self {
             file,
@@ -90,6 +98,7 @@ impl WalWriter {
             path,
             sync_mode,
             pending_bytes: 0,
+            fd_offset,
         })
     }
 
@@ -108,7 +117,28 @@ impl WalWriter {
         if ops.is_empty() {
             return Ok(());
         }
+        let record = self.build_record(ops)?;
+        self.writer.write_all(&record)?;
+        self.pending_bytes += record.len();
 
+        match self.sync_mode {
+            SyncMode::Strict => {
+                self.writer.flush()?;
+                self.file.sync_data()?;
+                self.pending_bytes = 0;
+            }
+            SyncMode::Batched if self.pending_bytes >= 64 * 1024 => {
+                self.writer.flush()?;
+                self.file.sync_data()?;
+                self.pending_bytes = 0;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Serialize one atomic WAL record (CRC + body) without touching the fd.
+    fn build_record(&self, ops: &[(&WalOp, &[u8], Option<&[u8]>)]) -> io::Result<Vec<u8>> {
         let atomic = ops.len() == 1;
         let mut body: Vec<u8> = Vec::with_capacity(64);
         if atomic {
@@ -145,24 +175,37 @@ impl WalWriter {
         hasher.update(&body);
         let crc = hasher.finalize();
 
-        self.writer.write_all(&crc.to_le_bytes())?;
-        self.writer.write_all(&body)?;
-        self.pending_bytes += 4 + body.len();
+        let mut record = Vec::with_capacity(4 + body.len());
+        record.extend_from_slice(&crc.to_le_bytes());
+        record.extend_from_slice(&body);
+        Ok(record)
+    }
 
-        match self.sync_mode {
-            SyncMode::Strict => {
-                self.writer.flush()?;
-                self.file.sync_data()?;
-                self.pending_bytes = 0;
-            }
-            SyncMode::Batched if self.pending_bytes >= 64 * 1024 => {
-                self.writer.flush()?;
-                self.file.sync_data()?;
-                self.pending_bytes = 0;
-            }
-            _ => {}
+    /// v4.5 group commit: append one atomic record and flush it to the file
+    /// descriptor WITHOUT fsyncing, returning the absolute end-offset token
+    /// of the written bytes. The caller hands the token to
+    /// `Engine::wait_synced`, which pipelines one fsync across every
+    /// concurrent writer (MySQL-style group commit). Appends stay serialized
+    /// under the WAL write lock, so tokens are monotonic; each fsync covers
+    /// the whole inode, so every token flushed before a round's fsync call is
+    /// durable once that round completes (rotation fsyncs the closing
+    /// segment, keeping pre-rotation tokens durable too).
+    pub fn append_batch_deferred(
+        &mut self,
+        ops: &[(&WalOp, &[u8], Option<&[u8]>)],
+    ) -> io::Result<u64> {
+        if ops.is_empty() {
+            return Ok(self.fd_offset);
         }
-        Ok(())
+        let record = self.build_record(ops)?;
+        self.writer.write_all(&record)?;
+        // The bytes must be in the page cache (fd) before the token is handed
+        // out: a later fsync of the inode has to be able to cover them.
+        self.writer.flush()?;
+        let len = record.len() as u64;
+        self.pending_bytes += record.len();
+        self.fd_offset += len;
+        Ok(self.fd_offset)
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
@@ -170,6 +213,16 @@ impl WalWriter {
         self.file.sync_data()?;
         self.pending_bytes = 0;
         Ok(())
+    }
+
+    /// v4.5: fsync the WAL inode from a cloned file descriptor. Does not
+    /// touch the BufWriter (empty in Strict mode — every append path flushes)
+    /// and does not block concurrent appends: fsync flushes the whole inode,
+    /// so bytes appended while the sync runs are covered too. The group
+    /// commit round leader uses this to avoid holding the WAL lock during
+    /// the fsync.
+    pub fn sync_fd(&self) -> io::Result<()> {
+        self.file.try_clone()?.sync_data()
     }
 
     /// Truncate the log to zero bytes (called after a successful full flush).

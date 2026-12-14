@@ -81,6 +81,10 @@ pub fn classify_error(message: &str) -> u16 {
         errno::ER_BAD_NULL_ERROR
     } else if m.contains("fk violation") {
         errno::ER_NO_REFERENCED_ROW_2
+    } else if m.contains("restrict violation") {
+        // v4.5 parent-side FK RESTRICT (DELETE/UPDATE of a referenced row) —
+        // MySQL "Cannot delete or update a parent row", errno 1451.
+        errno::ER_ROW_IS_REFERENCED_2
     } else if m.contains("check constraint") && m.contains("is violated") {
         // v4.4 CHECK constraints — MySQL 8 errno 3819.
         errno::ER_CHECK_CONSTRAINT_VIOLATED

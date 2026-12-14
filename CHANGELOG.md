@@ -1,5 +1,59 @@
 # Changelog
 
+## v4.5.0 (2026-12) — referential integrity, DnaQL UNION/FULL JOIN, group commit
+
+Roadmap P0 universality batch 2 (UNIVERSALITY_RU.md, P0 items 1, 5, 6):
+
+- **FOREIGN KEY execution, both sides** —
+  - `ON DELETE CASCADE` became **transitive** (worklist algorithm): deleting a
+    grandparent cascades through children AND grandchildren; FK cycles are
+    guarded by the visited-set (deletions map). Single-level cascade +
+    RESTRICT existed since v4.2 — now documented honestly: the CASCADE fact
+    was under-claimed in earlier universality docs.
+  - **UPDATE-side checks** (previously missing): a changed child FK value
+    must exist in the parent (errno 1452); changing a referenced parent
+    value is RESTRICT-blocked (errno 1451). NULL FK updates pass.
+  - **Column-level inline `REFERENCES t(col) [ON DELETE CASCADE]`** parses
+    into the same schema.foreign_keys list (the most common MySQL-native
+    form; previously only the table-level FOREIGN KEY clause was accepted).
+  - DROP COLUMN sweeps FKs declared on the dropped column; ALTER RENAME
+    carries them over; multi-row INSERT may reference earlier rows of the
+    same statement (self-referencing seed data no longer fails).
+  - `classify_error` maps "RESTRICT violation" → **1451** for wire clients.
+- **Native DnaQL `|> UNION [ALL] chr2`** — appends every row of the
+  chromosome (named-rows semantics: each right-side row keeps its own
+  fields); plain UNION dedupes whole rows across both sides (engine
+  `locus` provenance excluded from the key). `|> FULL [OUTER] JOIN chr2 ON
+  l = r` — LEFT semantics plus unmatched right rows (own fields only); the
+  ON-right operand resolves both bare and chromosome-qualified columns.
+- **SQL→DnaQL translator: FULL JOIN now translates** to the native stage
+  (differential test against the SQL engine); RIGHT stays an honest
+  rejection (swap the sides). UNION stays rejected (right-side projection
+  is not expressible without sub-pipelines).
+- **Group commit (MySQL-style) for `--sync strict`** — the durability ack
+  moved AFTER the mutation gate: writers append + flush their WAL batch and
+  memtable-apply under the gate, then wait on a pipelined fsync-round
+  coordinator (`Condvar`); the first uncovered writer becomes the round
+  leader and fsyncs via a cloned fd (`sync_fd` — lock-free for concurrent
+  appends, fsync covers the whole inode). Concurrent writers share one
+  fsync per round instead of serializing behind it — the MT-insert ack
+  bottleneck from bench_compare_results_linux.json (0.5× to MySQL).
+  Batched/Async modes unchanged; rotation remains the durability boundary
+  (the closing segment is fsynced before the rename).
+- **Honest semantics note**: with the ack after the gate, a reader can
+  observe a not-yet-fsynced write (that write was never acknowledged —
+  InnoDB-visible-before-durable semantics). Acknowledged data cannot be
+  lost; the kill-9/recovery suite covers the new path.
+
+New tests: `tests/fk_cascade_tests.rs` (6: transitive cascade over two
+levels, RESTRICT delete, UPDATE child/parent sides, self-referencing
+subtree, reopen persistence), `tests/group_commit_tests.rs` (3: 8-thread
+Strict writers durable across reopen, batch/put interleaving, simultaneous
+round coverage), `src/dna_ql/tests.rs` (+4: UNION ALL, UNION dedupe, FULL
+JOIN both sides, LEFT/INNER regression guard), transpiler FULL JOIN
+differential test. Full suites: `cargo test --features cms` and
+`cargo test --release` green (see CI).
+
 ## v4.4.0 (2026-12) — row constraints: CHECK, ENUM/SET, BOOLEAN, JSON
 
 Roadmap P0 universality batch (UNIVERSALITY_RU.md, P0 items 2–4):

@@ -275,6 +275,8 @@ impl Engine {
             },
             stats: stats.clone(),
             flush_lock: Mutex::new(()),
+            commit_coord: Mutex::new(CoordState::default()),
+            commit_cv: Condvar::new(),
             repair_hook: Some(hook.clone()),
             scrubber: None,
         });

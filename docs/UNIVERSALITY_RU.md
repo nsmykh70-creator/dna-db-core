@@ -10,13 +10,16 @@
 два нативных wire-протокола, SQL-конформность 32/32 на каноническом прогоне, шесть CMS
 переезжают без правки кода, эксплуатация (панель, метрики, самовосстановление) богаче ядер
 MySQL и PostgreSQL из коробки. Универсальность как *движка общего назначения* выросла в
-v4.4.0: появились CHECK-ограничения (INSERT/UPDATE/upsert, errno 3819), ENUM/SET-списки
-допустимых значений (errno 1265), BOOLEAN-алиас и JSON-колонки (TEXT-backed, валидация
-на записи errno 3141, JSON_EXTRACT/JSON_UNQUOTE). Осталось честное частичное: FK
-исполняется только на INSERT (проверка родителя), нет ON DELETE CASCADE и UPDATE-проверок;
-нет представлений, триггеров и хранимых процедур. Производительность: выигрыш у MySQL
-в 5 фазах из 7 (вставка 2,1×, пакет 2,6×, точечные чтения 1,8×), у PostgreSQL — в 3 из 7;
-честное отставание на многопоточной вставке (0,5× к MySQL, 0,16× к PG).
+v4.4.0 (CHECK-ограничения errno 3819, ENUM/SET errno 1265, BOOLEAN, JSON-колонки errno 3141
+с JSON_EXTRACT/JSON_UNQUOTE) и снова в v4.5.0: **ссылочная целостность исполняется на обеих
+сторонах** (транзитивный ON DELETE CASCADE, UPDATE-проверки, errno 1451/1452, inline
+REFERENCES), нативный DnaQL получил `|> UNION [ALL]` и `|> FULL [OUTER] JOIN` (FULL JOIN
+транслируется из SQL), Strict-режим получил group commit (писатели делят один fsync раунда).
+Осталось честное частичное: JSON без path-индексов, нет ON UPDATE CASCADE, нет представлений,
+триггеров и хранимых процедур. Производительность: выигрыш у MySQL в 5 фазах из 7
+(вставка 2,1×, пакет 2,6×, точечные чтения 1,8×), у PostgreSQL — в 3 из 7; узкое место
+многопоточной вставки (0,5× к MySQL на прогоне v4.2.0) устранено архитектурно group commit'ом
+v4.5 — свежие цифры после re-bench.
 
 ---
 
@@ -49,7 +52,7 @@ v3.5.0 против живых MySQL 8.4.6 и PostgreSQL 17.11: DNA-DB 25/32 →
 | INNER/LEFT/RIGHT/FULL JOIN | ✔ | ✔ | ✔ | v3.6 (`tests/sql_v36_features.rs`) |
 | Скалярные/IN/EXISTS, коррелированные подзапросы | ✔ | ✔ | ✔ | `tests/sql_v36_features.rs` |
 | CTE, WITH RECURSIVE | ✔ | ✔ | ✔ | v4.2.0 |
-| UNION / UNION ALL | ✔ | ✔ | ✔ | v3.6/v4.2 |
+| UNION / UNION ALL | ✔ | ✔ | ✔ | SQL: v3.6/v4.2; **нативный DnaQL `|> UNION [ALL]` — v4.5** |
 | Оконные функции (RANK, ROW_NUMBER, OVER) | ✔ | ✔ | ✔ | v4.2.0, `src/sql_engine/parser/select.rs` |
 | ROLLUP / CUBE / WITH ROLLUP | ✔ | ✔ | ✔ (GROUP BY) | v4.2.0 |
 | Транзакции BEGIN/COMMIT/ROLLBACK | ✔ | ✔ | ✔ | batch-WAL атомарность, `src/tx.rs` |
@@ -57,11 +60,12 @@ v3.5.0 против живых MySQL 8.4.6 и PostgreSQL 17.11: DNA-DB 25/32 →
 | UPSERT | ✔ (ON CONFLICT) | ✔ (ON DUPLICATE KEY) | ✔ | `tests/sql_v36_features.rs` |
 | **Online ALTER TABLE** (instant ADD/DROP/RENAME/MODIFY/CHANGE) | ✔ | частично (ALGORITHM=INSTANT — не все случаи) | ✗ (rewrite таблицы) | v4.2.0, один атомарный WAL-батч |
 | EXPLAIN | ✔ | ✔ | ✔ | v3.6 |
-| FOREIGN KEY (исполнение) | **частично** | ✔ | ✔ | INSERT-проверка родителя исполняется (`exec_insert_tx`); ON DELETE CASCADE и UPDATE-проверки не реализованы |
+| FOREIGN KEY (исполнение) | ✔ (v4.5) | ✔ | ✔ | INSERT-проверка родителя + **транзитивный ON DELETE CASCADE** (visit-set, циклы безопасны) + UPDATE-проверки обеих сторон (errno 1451/1452) + inline `REFERENCES` (`tests/fk_cascade_tests.rs`); нет ON UPDATE CASCADE (UPDATE родителя = RESTRICT) |
 | CHECK-ограничения | ✔ (v4.4) | ✔ | ✔ | колонковые/табличные/CONSTRAINT-named, INSERT/UPDATE/upsert, errno 3819 (`tests/row_constraints_tests.rs`) |
 | ENUM / SET | ✔ (v4.4) | ✔ | ✔ (CHECK) | списки допустимых значений исполняются на записи, errno 1265 |
 | BOOLEAN | ✔ (v4.4, tinyint(1)) | ✔ | ✔ | TRUE = 1 / FALSE = 0 |
 | JSON-тип | **частично** (v4.4) | ✔ | ✔ | TEXT-backed, валидация на записи (errno 3141), JSON_EXTRACT/JSON_UNQUOTE; без path-индексов и оператора `->` |
+| FULL OUTER JOIN (нативный DnaQL) | ✔ (v4.5) | — | — | `|> FULL JOIN chr2 ON l = r`; SQL→DnaQL-транслятор переводит FULL JOIN в эту стадию (`tests/sql_v36_features.rs` — дифф с SQL-движком) |
 | VIEW / TRIGGER / хранимые процедуры | ✗ | ✔ | ✔ | в планах |
 | SHOW DATABASES / USE | ✔ (wire) | ✔ | ✔ (\c) | `src/cms/compat/mod.rs:398` |
 
@@ -116,18 +120,24 @@ p99 точечного чтения: 0,040 мс (DNA-DB) против 0,081 (MyS
 1. **JSON — частично** (v4.4): TEXT-backed с валидацией на записи и
    JSON_EXTRACT/JSON_UNQUOTE; нет path-индексов и оператора `->`
    (функциональный эквивалент `->>` — JSON_UNQUOTE(JSON_EXTRACT(…))).
-2. **FOREIGN KEY — частично**: INSERT-проверка родителя исполняется
-   (`exec_insert_tx`, errno 1452); ON DELETE CASCADE и UPDATE-проверки
-   не реализованы (в планах).
+2. **FOREIGN KEY** — исполнение закрыто в v4.5 (транзитивный CASCADE,
+   UPDATE-проверки обеих сторон, inline REFERENCES, errno 1451/1452).
+   Осталось: `ON UPDATE CASCADE` (UPDATE родителя сейчас = RESTRICT) и
+   FK на составные ключи (цель FK должна быть первой PK-колонкой).
 3. **ENUM/SET на ALTER** — MODIFY/CHANGE сбрасывает список допустимых
    значений переобъявляемой колонки (redeclaration semantics); полный
    перенос parsed-meta через Stmt::ModifyColumn — follow-up.
 4. **VIEW, триггеры, хранимые процедуры** — не реализованы.
-5. **Движок нативного DnaQL** не имеет UNION [ALL] / FULL OUTER JOIN — они есть
-   на SQL-поверхности и в трансляторе (honest rejections при трансляции этих
-   форм в нативный DnaQL).
-6. **Многопоточная вставка** — 0,5× к MySQL и 0,16× к PG: узкое место ack-подтверждения
-   strict fsync; брать батчами (×200 — и картина переворачивается: 2,6× к MySQL).
+5. **Нативный DnaQL UNION** — `|> UNION [ALL] chr2` появился в v4.5, но
+   правая сторона — целая хромосома: проекция правого SELECT'а не
+   выразима без под-пайплайнов, поэтому SQL→DnaQL-транслятор по-прежнему
+   честно отвергает SQL UNION (RIGHT JOIN тоже; FULL JOIN теперь
+   транслируется).
+6. **Многопоточная вставка** — узкое место ack-подтверждения strict fsync
+   закрыто в v4.5 group commit (писатели делят один fsync раунда вместо
+   очереди за mutation gate; ack перенесён за gate — читатель может увидеть
+   ещё не fsync-нутую запись, подтверждённая потерять не может). Свежие
+   цифры к MySQL/PG — после re-bench (прогон 2026-11-09 был на v4.2.0).
 7. Один PK на таблицу (single-PK limitation, CMS_EDITION_RU.md §4).
 
 ## 7. Итоговая шкала универсальности
@@ -137,8 +147,8 @@ p99 точечного чтения: 0,040 мс (DNA-DB) против 0,081 (MyS
 | Замена MySQL для CMS/веб | **высокая** | 2 протокола, 32/32 SQL, 6 CMS E2E, wp-cli 21/21 |
 | Совместимость клиентов | **высокая** | mysqli/PDO/wp-cli/mysqldump/psql/psycopg2/JDBC/DBeaver |
 | Эксплуатация | **выше ядер MySQL/PG** | панель, метрики, Grafana, doctor, Raft — в одном бинарнике |
-| Движок общего назначения | **выше средней (v4.4)** | CHECK/ENUM/SET/BOOLEAN/JSON закрыты; осталось: FK-CASCADE, views, triggers |
-| Аналитическая нагрузка | **средняя** | GROUP BY/ROLLUP/окна есть; MT-загрузка — слабое место |
+| Движок общего назначения | **высокая (v4.5)** | CHECK/ENUM/SET/BOOLEAN/JSON/FK-исполнение закрыты; осталось: views, triggers, ON UPDATE CASCADE |
+| Аналитическая нагрузка | **средняя** | GROUP BY/ROLLUP/окна есть; MT-вставка — group commit с v4.5, свежий re-bench pending |
 
 ## 8. Источники
 
