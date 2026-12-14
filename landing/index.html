@@ -237,12 +237,12 @@ footer a{color:var(--accent)}
       </div>
     </div>
     <div class="stats">
-      <div class="stat"><b>34 261 ops/s</b><span>point reads (avg 0.029 ms) · быстрее MySQL 8.4 и PostgreSQL 17*</span></div>
+      <div class="stat"><b>34 261 ops/s</b><span>point reads (avg 0.029 ms) · 1,8× к MySQL 8.0 · 1,4× к PostgreSQL 16*</span></div>
       <div class="stat"><b>2 протокола</b><span>MySQL-wire :3306 · PostgreSQL-wire :5432</span></div>
       <div class="stat"><b>339 тестов</b><span>cargo test --features cms · CI зелёный</span></div>
       <div class="stat"><b>6 CMS E2E</b><span>WordPress · WooCommerce · Drupal · Joomla · MediaWiki · OpenCart</span></div>
     </div>
-    <p class="small muted" style="margin-top:.6em">* docs/bench_compare_results_linux.json, benchmark-раннер проекта, --sync strict</p>
+    <p class="small muted" style="margin-top:.6em">* docs/bench_compare_results_linux.json · прогон 2026-11-09, ubuntu-latest (native apt-сервисы): DNA-DB v4.2.0 · MySQL 8.0.46 · PostgreSQL 16.15, durability по умолчанию</p>
   </div>
 </header>
 
@@ -535,18 +535,59 @@ EMIT locus, mismatches, name;</code></pre>
 <section id="bench">
   <div class="lang on" data-lang="ru">
     <h2>Бенчмарки</h2>
-    <p>Честно и с источником: точечные чтения — 34 261 ops/s (avg 0.029 ms, p99 0.040 ms) против MySQL 8.4 — 18 701 ops/s и PostgreSQL 17 — 23 743 ops/s; смешанная нагрузка — на уровне MySQL. Замеры — benchmark-раннер проекта (<code class="inline">--sync strict</code>, fsync WAL на каждый ack): <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/bench_compare_results_linux.json">docs/bench_compare_results_linux.json</a>.</p>
+    <p>Честно и с источником: точечные чтения — 34 261 ops/s (avg 0.029 ms, p99 0.040 ms) против MySQL 8.0.46 — 18 701 ops/s и PostgreSQL 16.15 — 23 743 ops/s; смешанная нагрузка — паритет с MySQL (0,97×). Прогон 2026-11-09 на ubuntu-latest: нативные apt-сервисы, одинаковая нагрузка и RNG, durability по умолчанию у всех трёх; DNA-DB в прогоне — v4.2.0 (strict fsync). Полные таблицы и графики: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DB_COMPARISON_RU.md">DB_COMPARISON_RU.md §9</a> · универсальность по осям: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/UNIVERSALITY_RU.md">UNIVERSALITY_RU.md</a>.</p>
+    <h3>Сравнение по фазам (ops/s, больше — лучше; жирным — победитель фазы)</h3>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th>Фаза</th><th>DNA-DB v4.2.0</th><th>MySQL 8.0.46</th><th>PostgreSQL 16.15</th></tr></thead>
+      <tbody>
+        <tr><td>Вставка, 1 поток</td><td><b>4 263</b></td><td>2 022</td><td>7 258</td></tr>
+        <tr><td>Вставка, 8 потоков</td><td>4 472</td><td>8 879</td><td><b>28 415</b></td></tr>
+        <tr><td>Пакет ×200 строк</td><td><b>278 857</b></td><td>108 922</td><td>241 057</td></tr>
+        <tr><td>Точечное чтение</td><td><b>34 261</b></td><td>18 701</td><td>23 743</td></tr>
+        <tr><td>Смешанная 80/20, 8 потоков</td><td>15 380</td><td>15 863</td><td><b>36 243</b></td></tr>
+        <tr><td>SQL INSERT ×3 000</td><td><b>4 005</b></td><td>1 561</td><td>7 131</td></tr>
+        <tr><td>SQL SELECT по PK ×1 500</td><td><b>28 188</b></td><td>16 366</td><td>21 976</td></tr>
+      </tbody>
+    </table></div>
   </div>
   <div class="lang" data-lang="en">
     <h2>Benchmarks</h2>
-    <p>Honestly, with a source: point reads — 34,261 ops/s (avg 0.029 ms, p99 0.040 ms) vs MySQL 8.4 — 18,701 ops/s and PostgreSQL 17 — 23,743 ops/s; mixed workload — on par with MySQL. Measured by the project's benchmark runner (<code class="inline">--sync strict</code>, fsync WAL per ack): <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/bench_compare_results_linux.json">docs/bench_compare_results_linux.json</a>.</p>
+    <p>Honestly, with a source: point reads — 34,261 ops/s (avg 0.029 ms, p99 0.040 ms) vs MySQL 8.0.46 — 18,701 ops/s and PostgreSQL 16.15 — 23,743 ops/s; the mixed workload is on par with MySQL (0.97×). Run of 2026-11-09 on ubuntu-latest: native apt services, identical load and RNG, default durability for all three; DNA-DB in this run is v4.2.0 (strict fsync). Full tables and charts: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DB_COMPARISON_RU.md">DB_COMPARISON_RU.md §9</a> · universality by dimension: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/UNIVERSALITY_RU.md">UNIVERSALITY_RU.md</a>.</p>
+    <h3>Per-workload comparison (ops/s, higher is better; bold = winner)</h3>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th>Workload</th><th>DNA-DB v4.2.0</th><th>MySQL 8.0.46</th><th>PostgreSQL 16.15</th></tr></thead>
+      <tbody>
+        <tr><td>Insert, 1 thread</td><td><b>4,263</b></td><td>2,022</td><td>7,258</td></tr>
+        <tr><td>Insert, 8 threads</td><td>4,472</td><td>8,879</td><td><b>28,415</b></td></tr>
+        <tr><td>Batch ×200 rows</td><td><b>278,857</b></td><td>108,922</td><td>241,057</td></tr>
+        <tr><td>Point reads</td><td><b>34,261</b></td><td>18,701</td><td>23,743</td></tr>
+        <tr><td>Mixed 80/20, 8 threads</td><td>15,380</td><td>15,863</td><td><b>36,243</b></td></tr>
+        <tr><td>SQL INSERT ×3,000</td><td><b>4,005</b></td><td>1,561</td><td>7,131</td></tr>
+        <tr><td>SQL SELECT by PK ×1,500</td><td><b>28,188</b></td><td>16,366</td><td>21,976</td></tr>
+      </tbody>
+    </table></div>
   </div>
   <div class="lang" data-lang="uk">
     <h2>Бенчмарки</h2>
-    <p>Чесно й із джерелом: точкові читання — 34 261 ops/s (avg 0.029 ms, p99 0.040 ms) проти MySQL 8.4 — 18 701 ops/s і PostgreSQL 17 — 23 743 ops/s; змішане навантаження — на рівні MySQL. Виміри — benchmark-ранер проєкту (<code class="inline">--sync strict</code>, fsync WAL на кожен ack): <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/bench_compare_results_linux.json">docs/bench_compare_results_linux.json</a>.</p>
+    <p>Чесно й із джерелом: точкові читання — 34 261 ops/s (avg 0.029 ms, p99 0.040 ms) проти MySQL 8.0.46 — 18 701 ops/s і PostgreSQL 16.15 — 23 743 ops/s; змішане навантаження — паритет із MySQL (0,97×). Прогон 2026-11-09 на ubuntu-latest: нативні apt-сервіси, однакове навантаження й RNG, durability за замовчуванням у всіх трьох; DNA-DB у прогоні — v4.2.0 (strict fsync). Повні таблиці та графіки: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/DB_COMPARISON_RU.md">DB_COMPARISON_RU.md §9</a> · універсальність за осями: <a href="https://github.com/nsmykh70-creator/dna-db-core/blob/main/docs/UNIVERSALITY_RU.md">UNIVERSALITY_RU.md</a>.</p>
+    <h3>Порівняння за фазами (ops/s, більше — краще; жирним — переможець фази)</h3>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th>Фаза</th><th>DNA-DB v4.2.0</th><th>MySQL 8.0.46</th><th>PostgreSQL 16.15</th></tr></thead>
+      <tbody>
+        <tr><td>Вставка, 1 потік</td><td><b>4 263</b></td><td>2 022</td><td>7 258</td></tr>
+        <tr><td>Вставка, 8 потоків</td><td>4 472</td><td>8 879</td><td><b>28 415</b></td></tr>
+        <tr><td>Пакет ×200 рядків</td><td><b>278 857</b></td><td>108 922</td><td>241 057</td></tr>
+        <tr><td>Точкове читання</td><td><b>34 261</b></td><td>18 701</td><td>23 743</td></tr>
+        <tr><td>Змішана 80/20, 8 потоків</td><td>15 380</td><td>15 863</td><td><b>36 243</b></td></tr>
+        <tr><td>SQL INSERT ×3 000</td><td><b>4 005</b></td><td>1 561</td><td>7 131</td></tr>
+        <tr><td>SQL SELECT за PK ×1 500</td><td><b>28 188</b></td><td>16 366</td><td>21 976</td></tr>
+      </tbody>
+    </table></div>
   </div>
   <div class="charts">
-    <figure><img src="assets/charts/throughput.png" alt="throughput chart" loading="lazy"><figcaption>Throughput · DNA-DB vs MySQL 8.4 vs PostgreSQL 17</figcaption></figure>
+    <figure><img src="assets/charts/compare_point_read.png" alt="point read comparison chart" loading="lazy"><figcaption>Point reads · DNA-DB 34 261 · MySQL 18 701 · PostgreSQL 23 743 (ops/s)</figcaption></figure>
+    <figure><img src="assets/charts/compare_ratio.png" alt="ratio comparison chart" loading="lazy"><figcaption>DNA-DB / MySQL · DNA-DB / PostgreSQL — 7 фаз, ≥1 — быстрее</figcaption></figure>
+    <figure><img src="assets/charts/throughput.png" alt="throughput chart" loading="lazy"><figcaption>Throughput · DNA-DB vs MySQL 8.0 vs PostgreSQL 16</figcaption></figure>
     <figure><img src="assets/charts/latency.png" alt="latency chart" loading="lazy"><figcaption>Latency · avg / p50 / p95 / p99</figcaption></figure>
   </div>
 </section>
