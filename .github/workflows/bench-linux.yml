@@ -54,10 +54,14 @@ jobs:
           # auth_socket: sudo mysql получает ERROR 1045. Пробуем socket-аутентификацию,
           # затем документированный пароль образа 'root'; далее переводим root
           # на mysql_native_password/bench, как ожидает scripts/bench_compare.py.
+          # MySQL 8.4+ runners removed/disabled mysql_native_password
+          # (ERROR 1524) — fall back to the default plugin (caching_sha2).
           if sudo mysql -e "SELECT 1" >/dev/null 2>&1; then
-            sudo mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY 'bench'; FLUSH PRIVILEGES;"
+            sudo mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY 'bench'; FLUSH PRIVILEGES;" 2>/dev/null \
+              || sudo mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED BY 'bench'; FLUSH PRIVILEGES;"
           elif mysql -uroot -proot -e "SELECT 1" >/dev/null 2>&1; then
-            mysql -uroot -proot -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY 'bench'; FLUSH PRIVILEGES;"
+            mysql -uroot -proot -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY 'bench'; FLUSH PRIVILEGES;" 2>/dev/null \
+              || mysql -uroot -proot -e "ALTER USER 'root'@'localhost' IDENTIFIED BY 'bench'; FLUSH PRIVILEGES;"
           else
             echo "MySQL: ни socket-аутентификация, ни root/root не сработали" >&2; exit 1
           fi
@@ -80,7 +84,7 @@ jobs:
             sudo -u postgres psql -c "CREATE DATABASE bench OWNER bench;"
 
       - name: Python-драйверы и графика
-        run: python3 -m pip install --quiet pymysql psycopg2-binary matplotlib
+        run: python3 -m pip install --quiet pymysql cryptography psycopg2-binary matplotlib
 
       - name: Сборка DNA-DB (release)
         run: cargo build --release
