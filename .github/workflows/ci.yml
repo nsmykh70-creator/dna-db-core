@@ -31,8 +31,9 @@ jobs:
         run: |
           set -o pipefail
           RUST_BACKTRACE=1 cargo test --release 2>&1 | tee /tmp/test_plain.log || {
-            echo "### plain release failure tail" >> "$GITHUB_STEP_SUMMARY"
-            tail -c 8000 /tmp/test_plain.log >> "$GITHUB_STEP_SUMMARY" || true
+            tail -c 4000 /tmp/test_plain.log | fold -w 700 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
             exit 1
           }
 
@@ -64,8 +65,9 @@ jobs:
         run: |
           set -o pipefail
           RUST_BACKTRACE=1 cargo test --features cms 2>&1 | tee /tmp/test_cms.log || {
-            echo "### cms failure tail" >> "$GITHUB_STEP_SUMMARY"
-            tail -c 8000 /tmp/test_cms.log >> "$GITHUB_STEP_SUMMARY" || true
+            tail -c 4000 /tmp/test_cms.log | fold -w 700 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
             exit 1
           }
 
